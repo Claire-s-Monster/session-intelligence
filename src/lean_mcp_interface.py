@@ -2248,8 +2248,7 @@ class LeanMCPInterface:
                 )
             resolved.setdefault(canonical, value)
             message = (
-                f"Parameter '{alias}' is deprecated for '{tool_name}'; "
-                f"use '{canonical}' instead."
+                f"Parameter '{alias}' is deprecated for '{tool_name}'; use '{canonical}' instead."
             )
             logger.warning(message)
             warnings.append(message)

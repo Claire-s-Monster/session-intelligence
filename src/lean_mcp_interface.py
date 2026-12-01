@@ -2232,7 +2232,10 @@ class LeanMCPInterface:
             if alias not in resolved:
                 continue
             value = resolved.pop(alias)
-            if canonical in resolved and resolved[canonical] != value:
+            # Type-sensitive: JSON true/1 compare equal in Python but differ.
+            if canonical in resolved and (
+                type(resolved[canonical]) is not type(value) or resolved[canonical] != value
+            ):
                 return (
                     parameters,
                     [],

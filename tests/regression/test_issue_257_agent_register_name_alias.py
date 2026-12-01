@@ -160,6 +160,15 @@ class TestAgentRegisterNameAliasOverTransports:
         assert await engine.agent_get_info("agent-one") is None
         assert await engine.agent_get_info("agent-two") is None
 
+    async def test_conflicting_values_of_different_types_rejected(self, call):
+        envelope = await call(
+            "agent_register",
+            {"name": True, "agent_name": 1, "agent_type": "domain"},
+        )
+
+        assert envelope["status"] == "error"
+        assert "conflict" in envelope["error"]
+
     async def test_validation_error_after_alias_still_carries_warnings(self, call, engine):
         envelope = await call("agent_register", {"name": "no-type-agent"})
 

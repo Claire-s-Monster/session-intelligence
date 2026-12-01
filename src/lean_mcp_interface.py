@@ -1645,7 +1645,10 @@ class LeanMCPInterface:
                 "properties": {
                     "agent_name": {
                         "type": "string",
-                        "description": "Unique agent name (e.g., 'focused-quality-resolver')",
+                        "description": (
+                            "Unique agent name (e.g., 'focused-quality-resolver'). "
+                            "'name' is accepted as a deprecated alias."
+                        ),
                     },
                     "agent_type": {
                         "type": "string",
@@ -2204,6 +2207,56 @@ class LeanMCPInterface:
 
         return result
 
+    # Issue #257: deprecated parameter aliases, per tool. Applied before strict
+    # validation so stale prompts keep working; deliberately not generic.
+    _DEPRECATED_PARAM_ALIASES: dict[str, dict[str, str]] = {
+        "agent_register": {"name": "agent_name"},
+    }
+
+    def resolve_deprecated_aliases(
+        self, tool_name: str, parameters: dict[str, Any]
+    ) -> tuple[dict[str, Any], list[str], dict[str, Any] | None]:
+        """Rename deprecated parameter aliases to their canonical names.
+
+        Returns (parameters, warnings, error). `error` is an invalid-parameters
+        envelope when an alias and its canonical name are both given with
+        different values; otherwise None. The input mapping is not mutated.
+        """
+        aliases = self._DEPRECATED_PARAM_ALIASES.get(tool_name)
+        if not aliases or not any(alias in parameters for alias in aliases):
+            return parameters, [], None
+
+        resolved = dict(parameters)
+        warnings: list[str] = []
+        for alias, canonical in aliases.items():
+            if alias not in resolved:
+                continue
+            value = resolved.pop(alias)
+            # Type-sensitive: JSON true/1 compare equal in Python but differ.
+            if canonical in resolved and (
+                type(resolved[canonical]) is not type(value) or resolved[canonical] != value
+            ):
+                return (
+                    parameters,
+                    [],
+                    {
+                        "tool": tool_name,
+                        "status": "error",
+                        "error": (
+                            f"Invalid parameters for '{tool_name}' - '{alias}' and "
+                            f"'{canonical}' conflict (different values); '{alias}' is "
+                            f"a deprecated alias, pass only '{canonical}'."
+                        ),
+                    },
+                )
+            resolved.setdefault(canonical, value)
+            message = (
+                f"Parameter '{alias}' is deprecated for '{tool_name}'; use '{canonical}' instead."
+            )
+            logger.warning(message)
+            warnings.append(message)
+        return resolved, warnings, None
+
     def validate_tool_parameters(
         self, tool_name: str, parameters: dict[str, Any]
     ) -> dict[str, Any] | None:
@@ -2688,8 +2741,15 @@ class LeanMCPInterface:
 
             # Validate against the declared schema before dispatch. Shared with the
             # HTTP transport so both refuse an invalid call identically (issue #61).
+            parameters, alias_warnings, alias_error = self.resolve_deprecated_aliases(
+                tool_name, parameters
+            )
+            if alias_error is not None:
+                return alias_error
             validation_error = self.validate_tool_parameters(tool_name, parameters)
             if validation_error is not None:
+                if alias_warnings:
+                    validation_error = {**validation_error, "warnings": alias_warnings}
                 return validation_error
 
             try:
@@ -2707,10 +2767,20 @@ class LeanMCPInterface:
                 else:
                     inner_status = getattr(result, "status", None)
                 envelope_status = "error" if inner_status == "error" else "success"
-                return {"tool": tool_name, "status": envelope_status, "result": result}
+                envelope = {"tool": tool_name, "status": envelope_status, "result": result}
+                if alias_warnings:
+                    envelope["warnings"] = alias_warnings
+                return envelope
             except Exception as e:
                 logger.error(f"Error executing {tool_name}: {e}")
-                return {"tool": tool_name, "status": "error", "error": str(e)}
+                error_envelope: dict[str, Any] = {
+                    "tool": tool_name,
+                    "status": "error",
+                    "error": str(e),
+                }
+                if alias_warnings:
+                    error_envelope["warnings"] = alias_warnings
+                return error_envelope
 
         @self.app.tool(
             description=(

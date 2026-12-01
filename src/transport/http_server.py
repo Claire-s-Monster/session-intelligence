@@ -935,6 +935,14 @@ curl -X POST http://127.0.0.1:4002/tools/agent_query_learnings \\
                 tp = type(tool_params).__name__
                 result = {"error": f"parameters must be a mapping, got {tp}"}
                 tool_params = None
+            alias_warnings: list[str] = []
+            if tool_params is not None:
+                # Issue #257: deprecated parameter aliases, resolved before validation.
+                resolve = lean_interface.resolve_deprecated_aliases
+                tool_params, alias_warnings, alias_error = resolve(target, tool_params)
+                if alias_error is not None:
+                    result = alias_error
+                    tool_params = None
             if tool_params is None:
                 pass  # result already set above
             elif target not in tool_registry:
@@ -945,7 +953,11 @@ curl -X POST http://127.0.0.1:4002/tools/agent_query_learnings \\
             elif (
                 validation_error := lean_interface.validate_tool_parameters(target, tool_params)
             ) is not None:
-                result = validation_error
+                result = (
+                    {**validation_error, "warnings": alias_warnings}
+                    if alias_warnings
+                    else validation_error
+                )
             else:
                 # Tools that read/write session state - need DB sync
                 session_modifying_tools = {
@@ -1009,6 +1021,8 @@ curl -X POST http://127.0.0.1:4002/tools/agent_query_learnings \\
                         inner_status = getattr(tool_result, "status", None)
                     envelope_status = "error" if inner_status == "error" else "success"
                     result = {"tool": target, "status": envelope_status, "result": limited}
+                    if alias_warnings:
+                        result["warnings"] = alias_warnings
 
                     # Persist session changes to database after session-modifying operations
                     if target in session_modifying_tools:
@@ -1023,6 +1037,8 @@ curl -X POST http://127.0.0.1:4002/tools/agent_query_learnings \\
                 except Exception as e:
                     logger.exception(f"Error executing tool {target}")
                     result = {"tool": target, "status": "error", "error": str(e)}
+                    if alias_warnings:
+                        result["warnings"] = alias_warnings
 
         elif tool_name == "server_info":
             result = lean_interface.build_server_info(transport="HTTP (SSE)")

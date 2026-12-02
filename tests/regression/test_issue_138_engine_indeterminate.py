@@ -126,15 +126,22 @@ async def test_agent_stop_success_none_is_indeterminate(engine):
     """An agent_stop reporting success=None (the transcript parser could
     not determine an outcome) must transition into INDETERMINATE, not the
     ERROR that `.get("success")` falsy-coercion currently produces."""
-    result = await engine.session_track_execution(
+    # Issue #255: an evidence-free stop with no prior start is ignored, so
+    # the execution must be started first.
+    start = await engine.session_track_execution(
         session_id=None,
+        agent_name="indeterminate-none-agent",
+        step_data={"phase": "agent_start", "agent_type": AGENT_TYPE},
+        allow_unbound=True,
+    )
+    result = await engine.session_track_execution(
+        session_id=start.session_id,
         agent_name="indeterminate-none-agent",
         step_data={
             "phase": "agent_stop",
             "agent_type": AGENT_TYPE,
             "success": None,
         },
-        allow_unbound=True,
     )
     assert result.status == "success"
 
@@ -158,14 +165,20 @@ async def test_agent_stop_missing_success_key_is_indeterminate(engine):
     """An agent_stop with no 'success' key at all is indistinguishable
     from success=None via .get() and must resolve the same way:
     INDETERMINATE, not ERROR."""
-    result = await engine.session_track_execution(
+    # Issue #255: start first; a start-less evidence-free stop is ignored.
+    start = await engine.session_track_execution(
         session_id=None,
+        agent_name="indeterminate-missing-agent",
+        step_data={"phase": "agent_start", "agent_type": AGENT_TYPE},
+        allow_unbound=True,
+    )
+    result = await engine.session_track_execution(
+        session_id=start.session_id,
         agent_name="indeterminate-missing-agent",
         step_data={
             "phase": "agent_stop",
             "agent_type": AGENT_TYPE,
         },
-        allow_unbound=True,
     )
     assert result.status == "success"
 

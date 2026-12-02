@@ -300,6 +300,7 @@ _STDLIB_ALLOWLIST = {
     "pathlib",
     "re",
     "sys",
+    "time",
     "typing",
 }
 

@@ -57,6 +57,17 @@ from __future__ import annotations
 
 import json
 import os
+import time
+
+# Issue #254: re-read attempts/delay when the transcript may be mid-flush.
+FLUSH_RETRY_ATTEMPTS = 3
+FLUSH_RETRY_DELAY_S = 0.15
+
+
+def _sleep(seconds: float) -> None:
+    """Indirection so tests can monkeypatch the flush-wait."""
+    time.sleep(seconds)
+
 
 # Issue #181: the tool whose successful result is the agent's final answer.
 _HANDBACK_TOOL_NAME = "SubagentHandback"
@@ -97,12 +108,48 @@ def summarize_transcript(path: str) -> dict:
     if not os.path.exists(path):
         return _indeterminate_result(f"transcript path does not exist: {path}")
 
+    result, truncated, no_final = _read_and_summarize(path)
+    # Issue #254: SubagentStop can fire before the final assistant text is
+    # flushed. A truncated trailing line, or rule (b) (no final answer after
+    # the last tool activity, last result not an error), is ambiguous --
+    # re-read a few times before committing to a verdict. Earlier recovered
+    # errors do not make rule (b) final.
+    for _ in range(FLUSH_RETRY_ATTEMPTS):
+        if not (truncated or no_final):
+            return result
+        _sleep(FLUSH_RETRY_DELAY_S)
+        result, truncated, no_final = _read_and_summarize(path)
+
+    if truncated:
+        result = {
+            **result,
+            "success": None,
+            "parse_error": result.get("parse_error")
+            or "transcript trailing line still truncated after retries",
+        }
+    return result
+
+
+def _read_and_summarize(path: str) -> tuple[dict, bool, bool]:
+    """Read the file once; return (summary, trailing_truncated, rule_b)."""
     try:
-        with open(path, encoding="utf-8") as handle:
+        # errors="replace": a concurrent write can leave the file ending
+        # mid-multibyte-character; that must surface as a truncated trailing
+        # line (retried), not a UnicodeDecodeError.
+        with open(path, encoding="utf-8", errors="replace") as handle:
             raw_lines = handle.readlines()
     except OSError as exc:
-        return _indeterminate_result(f"could not read transcript: {exc}")
+        return _indeterminate_result(f"could not read transcript: {exc}"), False, False
+    return _summarize_lines(raw_lines)
 
+
+def _summarize_lines(raw_lines: list[str]) -> tuple[dict, bool, bool]:
+    """Summarize already-read lines.
+
+    Returns (summary, last non-empty line malformed, rule (b) fired with the
+    last tool_result not an error).
+    """
+    last_line_failed = False
     tool_count = 0
     tools_used: list[str] = []
     errors: list[str] = []
@@ -132,8 +179,10 @@ def summarize_transcript(path: str) -> dict:
         try:
             entry = json.loads(line)
         except (ValueError, TypeError):
+            last_line_failed = True
             continue
 
+        last_line_failed = False
         entries_parsed += 1
         if not isinstance(entry, dict):
             continue
@@ -212,17 +261,23 @@ def summarize_transcript(path: str) -> dict:
                 saw_text_since_last_tool_event = True
 
     if entries_parsed == 0:
-        return _indeterminate_result("no usable entries found in transcript")
+        return (
+            _indeterminate_result("no usable entries found in transcript"),
+            last_line_failed,
+            False,
+        )
 
     # Issue #175: final-state judgment, not "any error anywhere => False".
+    rule_b = False
     if last_tool_result_is_error:
         success = False
     elif any_tool_event and not saw_text_since_last_tool_event:
         success = False
+        rule_b = True
     else:
         success = True
 
-    return {
+    summary = {
         "tool_count": tool_count,
         "tools_used": tools_used,
         "errors": errors,
@@ -231,3 +286,4 @@ def summarize_transcript(path: str) -> dict:
         "entries_parsed": entries_parsed,
         "parse_error": None,
     }
+    return summary, last_line_failed, rule_b

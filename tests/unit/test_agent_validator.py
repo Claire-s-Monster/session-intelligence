@@ -9,7 +9,9 @@ from pathlib import Path
 
 import pytest
 
+from core import agent_validator as agent_validator_module
 from core.agent_validator import (
+    BUILTIN_AGENT_TYPES,
     AgentNotFoundError,
     AgentValidator,
     AmbiguousAgentNameError,
@@ -266,3 +268,76 @@ class TestEnvVarControlsAgentsDir:
         validator = AgentValidator()
         known = validator.list_known_agents()
         assert "env-agent" in known
+
+
+# ---------------------------------------------------------------------------
+# 14. Built-in agent types (issue #258)
+# ---------------------------------------------------------------------------
+
+
+class TestBuiltinAgentTypes:
+    @pytest.mark.parametrize("name", sorted(BUILTIN_AGENT_TYPES))
+    def test_builtin_passes_in_strict(self, tmp_path: Path, name: str) -> None:
+        _write_agent(tmp_path, "domain", "real-agent", "name: real-agent")
+        validator = AgentValidator(agents_root=tmp_path, mode="strict")
+        assert validator.validate(name) is None
+
+    def test_builtin_is_case_sensitive(self, tmp_path: Path) -> None:
+        _write_agent(tmp_path, "domain", "real-agent", "name: real-agent")
+        validator = AgentValidator(agents_root=tmp_path, mode="strict")
+        with pytest.raises(AgentNotFoundError):
+            validator.validate("explore")
+
+
+# ---------------------------------------------------------------------------
+# 15. Stale cache refresh on miss (issue #258)
+# ---------------------------------------------------------------------------
+
+
+class TestCacheRefreshOnMiss:
+    def test_agent_created_after_construction_is_found(self, tmp_path: Path) -> None:
+        _write_agent(tmp_path, "domain", "old-agent", "name: old-agent")
+        validator = AgentValidator(agents_root=tmp_path, mode="strict")
+        _write_agent(tmp_path, "domain", "new-agent", "name: new-agent\ndescription: New")
+
+        result = validator.validate("new-agent")
+
+        assert isinstance(result, ValidatedAgent)
+        assert result.name == "new-agent"
+
+    def test_unknown_still_raises_after_refresh(self, tmp_path: Path) -> None:
+        _write_agent(tmp_path, "domain", "old-agent", "name: old-agent")
+        validator = AgentValidator(agents_root=tmp_path, mode="strict")
+        with pytest.raises(AgentNotFoundError):
+            validator.validate("ghost")
+
+    def test_rescan_is_rate_limited(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        _write_agent(tmp_path, "domain", "old-agent", "name: old-agent")
+        validator = AgentValidator(agents_root=tmp_path, mode="strict")
+
+        now = [1000.0]
+        monkeypatch.setattr(agent_validator_module.time, "monotonic", lambda: now[0])
+        scans: list[int] = []
+        original = validator._build_cache
+
+        def counting_build() -> dict[str, list[Path]]:
+            scans.append(1)
+            return original()
+
+        monkeypatch.setattr(validator, "_build_cache", counting_build)
+
+        with pytest.raises(AgentNotFoundError):
+            validator.validate("ghost")
+        assert len(scans) == 1
+
+        # Within the window: no further rescan, so a new file is not yet seen.
+        _write_agent(tmp_path, "domain", "late-agent", "name: late-agent")
+        now[0] += agent_validator_module._REFRESH_MIN_INTERVAL_SECONDS - 1
+        with pytest.raises(AgentNotFoundError):
+            validator.validate("late-agent")
+        assert len(scans) == 1
+
+        # After the window: rescan happens and the file is found.
+        now[0] += 2
+        assert isinstance(validator.validate("late-agent"), ValidatedAgent)
+        assert len(scans) == 2

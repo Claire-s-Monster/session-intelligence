@@ -4,6 +4,7 @@ import difflib
 import logging
 import os
 import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,21 @@ _MODE_ENV = "SESSION_INTELLIGENCE_AGENT_VALIDATION"
 _VALID_MODES = {"strict", "lenient", "off"}
 _DEFAULT_AGENTS_ROOT = Path("~/.claude/agents").expanduser()
 _DESCRIPTION_MAX_LEN = 500
+_REFRESH_MIN_INTERVAL_SECONDS = 30.0
+
+# Claude Code built-in subagent types: always valid, no agent file exists for them.
+BUILTIN_AGENT_TYPES = frozenset(
+    {
+        "general-purpose",
+        "Explore",
+        "Plan",
+        "statusline-setup",
+        "claude-code-guide",
+        "web-fetch",
+        "fork",
+        "output-style-setup",
+    }
+)
 
 
 class AgentNotFoundError(ValueError):
@@ -73,6 +89,7 @@ class AgentValidator:
         self._agents_root = self._resolve_root(agents_root)
         self._mode = self._resolve_mode(mode)
         self._cache: dict[str, list[Path]] = {}
+        self._last_refresh: float = float("-inf")
 
         if self._mode != "off":
             if self._agents_root is None or not self._agents_root.exists():
@@ -111,11 +128,25 @@ class AgentValidator:
             cache.setdefault(name, []).append(md_file)
         return cache
 
+    def _refresh_cache_if_due(self) -> bool:
+        """Rebuild the name cache at most once per interval. Returns True if rebuilt."""
+        now = time.monotonic()
+        if now - self._last_refresh < _REFRESH_MIN_INTERVAL_SECONDS:
+            return False
+        self._last_refresh = now
+        self._cache = self._build_cache()
+        return True
+
     def validate(self, agent_name: str) -> ValidatedAgent | None:
         if self._mode == "off":
             return None
 
+        if agent_name in BUILTIN_AGENT_TYPES:
+            return None
+
         matches = self._cache.get(agent_name, [])
+        if not matches and self._refresh_cache_if_due():
+            matches = self._cache.get(agent_name, [])
 
         if len(matches) > 1:
             paths_str = ", ".join(str(p) for p in matches)

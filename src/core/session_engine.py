@@ -3001,7 +3001,9 @@ class SessionIntelligenceEngine:
     @staticmethod
     def _command_base(command: str) -> str:
         tokens = command.split()
-        return tokens[0].lower() if tokens else ""
+        base = tokens[0].lower() if tokens else ""
+        # Git MCP tool calls (git_status, git_log, ...) belong to the git category.
+        return "git" if base.startswith("git_") else base
 
     @staticmethod
     def _command_patterns(commands: list[CommandExecution]) -> list[str]:
@@ -3040,8 +3042,8 @@ class SessionIntelligenceEngine:
             n = sum(1 for _ in run)
             if n >= 2:
                 findings.append(f"'{cmd}' run {n} times consecutively")
-        for failed, run in groupby(self._command_failed(c) for c in commands):
-            n = sum(1 for _ in run)
+        for failed, fail_run in groupby(self._command_failed(c) for c in commands):
+            n = sum(1 for _ in fail_run)
             if failed and n >= 2:
                 findings.append(f"{n} consecutive failing commands")
         if timing:

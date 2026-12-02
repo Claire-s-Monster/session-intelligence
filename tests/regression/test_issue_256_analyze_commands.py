@@ -48,7 +48,17 @@ async def _seed(engine, commands: list[str]) -> None:
 
 @pytest.mark.regression
 async def test_empty_session_returns_empty_result(engine):
+    # Create the session with an execution that records no command text.
+    await engine.session_track_execution(
+        session_id=SESSION_ID,
+        agent_name="agent-a",
+        step_data={"phase": "start", "agent_type": "focused"},
+    )
+    session = await engine._hydrate_session(SESSION_ID)
+    assert session is not None  # the session exists; it just has no commands
+
     result = await engine.session_analyze_commands(session_id=SESSION_ID)
+    assert result.session_id == SESSION_ID
     assert result.patterns == []
     assert result.inefficiencies == []
     assert result.suggestions == []
@@ -98,7 +108,17 @@ async def test_command_types_filter(engine):
 
     assert result.metrics["total_commands"] == 2.0
     assert result.patterns == ["git x2", "git status x2"]
+    assert any("'git status' run 2 times consecutively" in i for i in result.inefficiencies)
     assert not any("pytest" in i for i in result.inefficiencies)
+
+
+@pytest.mark.regression
+async def test_command_types_git_matches_git_mcp_calls(engine):
+    await _seed(engine, ["git_status", "git_log", "pytest tests/"])
+
+    result = await engine.session_analyze_commands(session_id=SESSION_ID, command_types=["git"])
+
+    assert result.metrics["total_commands"] == 2.0
 
 
 @pytest.mark.regression

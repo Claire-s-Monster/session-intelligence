@@ -1764,6 +1764,16 @@ class SessionIntelligenceEngine:
 
     # ===== EXECUTION TRACKING =====
 
+    @staticmethod
+    def _stop_has_evidence(step_data: dict[str, Any]) -> bool:
+        """True if an agent_stop reports an outcome, tools, or errors (#255)."""
+        return bool(
+            step_data.get("success") is not None
+            or step_data.get("tools_used")
+            or step_data.get("errors")
+            or step_data.get("error_count")
+        )
+
     async def session_track_execution(
         self,
         session_id: str | None,
@@ -1926,6 +1936,35 @@ class SessionIntelligenceEngine:
                         patterns_detected=[],
                         optimizations=[],
                     )
+
+        # Issue #255: type-agnostic extension of the guard above. A stop with
+        # no execution at all for this agent (no start, no earlier stop) and
+        # no evidence (outcome indeterminate, no tools, no errors) is a phantom
+        # from a failed SubagentStart + empty transcript. A stop carrying any
+        # evidence still creates its row; internal pseudo-agents are untouched.
+        if (
+            step_data.get("phase") == "agent_stop"
+            and agent_name not in INTERNAL_AGENT_NAMES
+            and agent_name not in self._agent_type_cache
+            and not self._stop_has_evidence(step_data)
+        ):
+            cached_session = self.session_cache.get(session_id)
+            has_execution = cached_session is not None and any(
+                agent_exec.agent_name == agent_name for agent_exec in cached_session.agents_executed
+            )
+            if not has_execution:
+                debug_logger.info(
+                    f"Ignoring evidence-free agent_stop with no prior start for "
+                    f"agent_name={agent_name!r} (issue #255)"
+                )
+                return ExecutionTrackingResult(
+                    step_id="ignored",
+                    session_id=session_id,
+                    agent_name=agent_name,
+                    status="ignored-no-start",
+                    patterns_detected=[],
+                    optimizations=[],
+                )
 
         if session_id not in self.session_cache:
             debug_logger.info(

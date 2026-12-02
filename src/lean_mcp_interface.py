@@ -2128,6 +2128,9 @@ class LeanMCPInterface:
                 "Aggregates invocations, successes, failures, indeterminate count, and "
                 "average duration from agent_executions records (issue #171: indeterminate "
                 "executions are excluded from invocations/successes/failures/success_rate). "
+                "Only terminal executions count as invocations (issue #255); non-terminal "
+                "executions (running/pending/etc.) are reported separately under "
+                "in_progress, and abandoned executions are excluded. "
                 "Use this for data-driven decisions about which agent types are actually "
                 "being used."
             ),

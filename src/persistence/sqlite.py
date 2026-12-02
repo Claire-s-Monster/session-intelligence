@@ -1566,7 +1566,7 @@ class SQLiteBackend(BaseDatabaseBackend):
             """
             SELECT agent_type, agent_name, status, performance, started_at, completed_at
             FROM agent_executions
-            WHERE started_at >= ? AND status != 'abandoned'
+            WHERE started_at >= ? AND status IS NOT 'abandoned'
             ORDER BY started_at DESC
             """,
             (cutoff,),

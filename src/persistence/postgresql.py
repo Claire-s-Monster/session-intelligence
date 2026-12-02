@@ -2130,7 +2130,7 @@ class PostgreSQLBackend(BaseDatabaseBackend):
                 SELECT agent_type, agent_name, status, performance, started_at, completed_at
                 FROM agent_executions
                 WHERE started_at >= NOW() - ($1 * INTERVAL '1 hour')
-                    AND status != 'abandoned'
+                    AND status IS DISTINCT FROM 'abandoned'
                 ORDER BY started_at DESC
                 """,
                 time_window_hours,

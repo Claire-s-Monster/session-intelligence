@@ -528,12 +528,15 @@ class LeanMCPInterface:
         # a real implementation.
 
         registry["session_analyze_commands"] = {
-            "implementation": self._wrap_tool(self.session_engine.session_analyze_commands),
+            "implementation": self._wrap_async_tool(self.session_engine.session_analyze_commands),
             "description": "Analyze hook-based commands for inefficiencies",
             "schema": {
                 "type": "object",
                 "properties": {
-                    "session_id": {"type": "string", "description": "Session to analyze"},
+                    "session_id": {
+                        "type": "string",
+                        "description": "Session to analyze (defaults to the current session)",
+                    },
                     "command_types": {
                         "type": "array",
                         "items": {"type": "string"},

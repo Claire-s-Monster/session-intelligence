@@ -11,9 +11,11 @@ import json
 import re
 import secrets
 import uuid
+from collections import Counter
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from itertools import groupby
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +47,7 @@ from models.session_models import (
     AgentPerformance,
     AgentRegistrationResult,
     AnalysisScope,
+    CommandAlternative,
     CommandAnalysisResult,
     CommandExecution,
     CoordinationResult,
@@ -2935,16 +2938,157 @@ class SessionIntelligenceEngine:
             recommendations=[],
         )
 
-    def session_analyze_commands(self, **kwargs) -> CommandAnalysisResult:
-        """Command analysis - placeholder implementation."""
-        return CommandAnalysisResult(
-            session_id=kwargs.get("session_id", "unknown"),
+    async def session_analyze_commands(
+        self,
+        session_id: str | None = None,
+        command_types: list[str] | None = None,
+        detect_inefficiencies: bool = True,
+        suggest_alternatives: bool = True,
+        include_timing: bool = True,
+        **_kwargs: Any,
+    ) -> CommandAnalysisResult:
+        """Analyze recorded commands for patterns, inefficiencies and metrics (#256).
+
+        session_id defaults to the current session. A missing or unknown
+        session yields an empty result rather than an error.
+        """
+        resolved_id = session_id or self._current_session_id
+        session = await self._hydrate_session(resolved_id) if resolved_id else None
+        empty = CommandAnalysisResult(
+            session_id=resolved_id or "unknown",
             analysis_period="current",
             patterns=[],
             inefficiencies=[],
             suggestions=[],
             metrics={},
         )
+        if session is None:
+            return empty
+
+        commands, step_count = self._flatten_commands(session)
+        if command_types:
+            wanted = {t.lower() for t in command_types}
+            commands = [c for c in commands if self._command_base(c.command) in wanted]
+        if not commands:
+            return empty
+
+        timing = include_timing and any(c.duration_ms > 0 for c in commands)
+        return CommandAnalysisResult(
+            session_id=resolved_id or "unknown",
+            analysis_period=(
+                f"{commands[0].started.isoformat()} to {commands[-1].started.isoformat()}"
+            ),
+            patterns=self._command_patterns(commands),
+            inefficiencies=(
+                self._command_inefficiencies(commands, timing) if detect_inefficiencies else []
+            ),
+            suggestions=(self._command_suggestions(commands) if suggest_alternatives else []),
+            metrics=self._command_metrics(commands, step_count, timing),
+        )
+
+    @staticmethod
+    def _flatten_commands(session: Session) -> tuple[list[CommandExecution], int]:
+        """Return all session commands ordered by start time, plus the step count."""
+        commands: list[CommandExecution] = []
+        steps = 0
+        for execution in session.agents_executed:
+            for step in execution.execution_steps:
+                steps += 1
+                commands.extend(step.commands_executed)
+        commands.sort(key=lambda c: c.started.timestamp())
+        return commands, steps
+
+    @staticmethod
+    def _command_base(command: str) -> str:
+        tokens = command.split()
+        return tokens[0].lower() if tokens else ""
+
+    @staticmethod
+    def _command_patterns(commands: list[CommandExecution]) -> list[str]:
+        """Top 10 command bases and 'base sub' prefixes seen at least twice."""
+        counts: Counter[str] = Counter()
+        for cmd in commands:
+            tokens = cmd.command.split()
+            if not tokens:
+                continue
+            counts[tokens[0]] += 1
+            if len(tokens) > 1:
+                counts[f"{tokens[0]} {tokens[1]}"] += 1
+        return [f"{name} x{n}" for name, n in counts.most_common(10) if n >= 2]
+
+    @staticmethod
+    def _repeated_commands(commands: list[CommandExecution]) -> dict[str, int]:
+        """Commands run >= 3 times in total or >= 2 times back to back."""
+        totals = Counter(c.command for c in commands)
+        repeated = {cmd: n for cmd, n in totals.items() if n >= 3}
+        for cmd, run in groupby(c.command for c in commands):
+            if sum(1 for _ in run) >= 2:
+                repeated[cmd] = totals[cmd]
+        return repeated
+
+    @staticmethod
+    def _command_failed(cmd: CommandExecution) -> bool:
+        return (not cmd.success) or cmd.exit_code != 0
+
+    def _command_inefficiencies(self, commands: list[CommandExecution], timing: bool) -> list[str]:
+        findings: list[str] = []
+        totals = Counter(c.command for c in commands)
+        for cmd, n in totals.items():
+            if n >= 3:
+                findings.append(f"'{cmd}' run {n} times in total")
+        for cmd, run in groupby(c.command for c in commands):
+            n = sum(1 for _ in run)
+            if n >= 2:
+                findings.append(f"'{cmd}' run {n} times consecutively")
+        for failed, run in groupby(self._command_failed(c) for c in commands):
+            n = sum(1 for _ in run)
+            if failed and n >= 2:
+                findings.append(f"{n} consecutive failing commands")
+        if timing:
+            findings.extend(
+                f"'{c.command}' took {c.duration_ms} ms (>60000 ms)"
+                for c in commands
+                if c.duration_ms > 60000
+            )
+        return findings
+
+    def _command_suggestions(self, commands: list[CommandExecution]) -> list[CommandAlternative]:
+        suggestions: list[CommandAlternative] = []
+        for cmd, n in self._repeated_commands(commands).items():
+            text = cmd.strip()
+            if text == "git status":
+                alt = "use the /git-status-summary skill or mcp__git__ git_status once"
+            elif text.startswith(("pytest", "pixi run test")):
+                alt = "run the targeted test subset or use -x/--lf"
+            else:
+                alt = f"batch or cache the result of '{cmd}' instead of re-running it"
+            suggestions.append(
+                CommandAlternative(
+                    alternative_command=alt,
+                    expected_improvement=f"avoid {n - 1} redundant runs of '{cmd}'",
+                    risk_level="low",
+                )
+            )
+        return suggestions
+
+    def _command_metrics(
+        self, commands: list[CommandExecution], step_count: int, timing: bool
+    ) -> dict[str, float]:
+        total = len(commands)
+        unique = len({c.command for c in commands})
+        metrics: dict[str, float] = {
+            "total_commands": float(total),
+            "unique_commands": float(unique),
+            "repeat_ratio": (1 - unique / total) if total else 0.0,
+            "commands_per_step": (total / step_count) if step_count else 0.0,
+        }
+        failures = sum(1 for c in commands if self._command_failed(c))
+        if failures:
+            metrics["failure_rate"] = failures / total
+        if timing:
+            durations = [c.duration_ms for c in commands if c.duration_ms > 0]
+            metrics["avg_duration_ms"] = sum(durations) / len(durations)
+        return metrics
 
     def session_track_missing_functions(self, **kwargs) -> MissingFunctionResult:
         """Missing function tracking - placeholder implementation."""

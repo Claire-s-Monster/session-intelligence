@@ -645,7 +645,6 @@ class TestToolWrapperIntegrity:
             "session_coordinate_agents",
             "session_analyze_patterns",
             "session_orchestrate_workflow",
-            "session_analyze_commands",
             "session_track_missing_functions",
         }
 

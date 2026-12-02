@@ -26,6 +26,7 @@ BUILTIN_AGENT_TYPES = frozenset(
         "general-purpose",
         "Explore",
         "Plan",
+        "Bash",
         "statusline-setup",
         "claude-code-guide",
         "web-fetch",
@@ -99,7 +100,10 @@ class AgentValidator:
                 )
                 self._mode = "off"
             else:
-                self._cache = self._build_cache()
+                try:
+                    self._cache = self._build_cache()
+                except OSError as exc:
+                    logger.warning("initial agent scan failed (%s); cache starts empty", exc)
 
     @staticmethod
     def _resolve_root(agents_root: Path | None) -> Path:
@@ -122,33 +126,63 @@ class AgentValidator:
         return "strict"
 
     def _build_cache(self) -> dict[str, list[Path]]:
+        """Scan the agents root. Raises OSError if the scan is incomplete."""
+        if not self._agents_root.is_dir():
+            raise OSError(f"agents root unavailable: {self._agents_root}")
+
+        errors: list[OSError] = []
         cache: dict[str, list[Path]] = {}
-        for md_file in self._agents_root.glob("**/*.md"):
-            name = md_file.stem
-            cache.setdefault(name, []).append(md_file)
+        for dirpath, _dirs, files in os.walk(self._agents_root, onerror=errors.append):
+            for fname in files:
+                if fname.endswith(".md"):
+                    md_file = Path(dirpath) / fname
+                    cache.setdefault(md_file.stem, []).append(md_file)
+        if errors:
+            raise OSError(f"incomplete agents scan under {self._agents_root}: {errors[0]}")
         return cache
 
     def _refresh_cache_if_due(self) -> bool:
-        """Rebuild the name cache at most once per interval. Returns True if rebuilt."""
+        """Rebuild the name cache at most once per interval. Returns True if replaced.
+
+        The cache is replaced only after a complete scan; a failed or partial scan
+        keeps the previous cache (the attempt still counts toward the rate limit).
+        """
         now = time.monotonic()
         if now - self._last_refresh < _REFRESH_MIN_INTERVAL_SECONDS:
             return False
         self._last_refresh = now
-        self._cache = self._build_cache()
+        try:
+            new_cache = self._build_cache()
+        except OSError as exc:
+            logger.warning("agent cache refresh failed; keeping previous cache: %s", exc)
+            return False
+        self._cache = new_cache
         return True
+
+    def _live_matches(self, agent_name: str) -> list[Path]:
+        """Cached paths for a name that still exist on disk."""
+        return [p for p in self._cache.get(agent_name, []) if p.is_file()]
 
     def validate(self, agent_name: str) -> ValidatedAgent | None:
         if self._mode == "off":
             return None
 
-        if agent_name in BUILTIN_AGENT_TYPES:
-            return None
+        is_builtin = agent_name in BUILTIN_AGENT_TYPES
+        if is_builtin:
+            # A local file of the same name supplies canonical metadata; otherwise
+            # the built-in is accepted without one.
+            local = self._live_matches(agent_name)
+            if len(local) != 1:
+                return None
+            matches = local
+        else:
+            cached = self._cache.get(agent_name, [])
+            matches = [p for p in cached if p.is_file()]
+            # Miss or stale entry (file removed/replaced): rescan if rate limit allows.
+            if (not matches or len(matches) != len(cached)) and self._refresh_cache_if_due():
+                matches = self._live_matches(agent_name)
 
-        matches = self._cache.get(agent_name, [])
-        if not matches and self._refresh_cache_if_due():
-            matches = self._cache.get(agent_name, [])
-
-        if len(matches) > 1:
+        if len(matches) > 1:  # only reachable for non-built-ins
             paths_str = ", ".join(str(p) for p in matches)
             raise AmbiguousAgentNameError(f"Multiple agent files named {agent_name!r}: {paths_str}")
 

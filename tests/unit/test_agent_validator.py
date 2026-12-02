@@ -282,6 +282,20 @@ class TestBuiltinAgentTypes:
         validator = AgentValidator(agents_root=tmp_path, mode="strict")
         assert validator.validate(name) is None
 
+    def test_bash_is_builtin(self, tmp_path: Path) -> None:
+        _write_agent(tmp_path, "domain", "real-agent", "name: real-agent")
+        validator = AgentValidator(agents_root=tmp_path, mode="strict")
+        assert "Bash" in BUILTIN_AGENT_TYPES
+        assert validator.validate("Bash") is None
+
+    def test_builtin_with_local_file_uses_file_metadata(self, tmp_path: Path) -> None:
+        _write_agent(tmp_path, "domain", "Explore", "name: Explore\ndescription: Local explorer")
+        validator = AgentValidator(agents_root=tmp_path, mode="strict")
+        result = validator.validate("Explore")
+        assert isinstance(result, ValidatedAgent)
+        assert result.agent_type == "domain"
+        assert result.description == "Local explorer"
+
     def test_builtin_is_case_sensitive(self, tmp_path: Path) -> None:
         _write_agent(tmp_path, "domain", "real-agent", "name: real-agent")
         validator = AgentValidator(agents_root=tmp_path, mode="strict")
@@ -310,6 +324,27 @@ class TestCacheRefreshOnMiss:
         validator = AgentValidator(agents_root=tmp_path, mode="strict")
         with pytest.raises(AgentNotFoundError):
             validator.validate("ghost")
+
+    def test_removed_file_is_not_accepted(self, tmp_path: Path) -> None:
+        _write_agent(tmp_path, "domain", "gone-agent", "name: gone-agent")
+        validator = AgentValidator(agents_root=tmp_path, mode="strict")
+        (tmp_path / "domain" / "gone-agent.md").unlink()
+        with pytest.raises(AgentNotFoundError):
+            validator.validate("gone-agent")
+
+    def test_failed_scan_keeps_previous_cache(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _write_agent(tmp_path, "domain", "keep-agent", "name: keep-agent")
+        validator = AgentValidator(agents_root=tmp_path, mode="strict")
+
+        def failing_build() -> dict[str, list[Path]]:
+            raise OSError("stalled")
+
+        monkeypatch.setattr(validator, "_build_cache", failing_build)
+        with pytest.raises(AgentNotFoundError):
+            validator.validate("ghost")
+        assert isinstance(validator.validate("keep-agent"), ValidatedAgent)
 
     def test_rescan_is_rate_limited(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         _write_agent(tmp_path, "domain", "old-agent", "name: old-agent")

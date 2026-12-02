@@ -1637,7 +1637,9 @@ class LeanMCPInterface:
                 "**SYSTEM**: agent — global pattern library, not bound to any project. "
                 "agent_name MUST match the filename stem of a file under "
                 "~/.claude/agents/{type}/{name}.md (validated; raises AgentNotFoundError "
-                "on typo). Call agent_get_info(agent_name=X) first to check if already "
+                "on typo), except Claude Code built-in agent types (general-purpose, "
+                "Explore, Plan, Bash, ...) which need no file. Call "
+                "agent_get_info(agent_name=X) first to check if already "
                 "registered before re-registering."
             ),
             "schema": {
@@ -1716,7 +1718,8 @@ class LeanMCPInterface:
             "description": (
                 "Log a decision made by this agent that applies across projects. "
                 "**SYSTEM**: agent — global cross-project pattern library; agent_name "
-                "MUST match ~/.claude/agents/{type}/{name}.md (validated). "
+                "MUST match ~/.claude/agents/{type}/{name}.md (validated; built-in "
+                "Claude Code agent types such as Explore or Bash are exempt). "
                 "**TIER**: decision — atomic choice (what was decided + reasoning), "
                 "queryable and valid-now. "
                 "**ANTI-DUPE**: call agent_query_decisions(agent_name=X, "
@@ -1864,7 +1867,8 @@ class LeanMCPInterface:
                 "Log a reusable pattern this agent has discovered. "
                 "**SYSTEM**: agent — global cross-project pattern library; agent_name "
                 "MUST match ~/.claude/agents/{type}/{name}.md (validated; raises "
-                "AgentNotFoundError on typo). "
+                "AgentNotFoundError on typo; built-in Claude Code agent types such as "
+                "Explore or Bash are exempt). "
                 "**TIER**: learning — reusable pattern with when/how-to-apply guidance. "
                 "**ANTI-DUPE**: call agent_query_learnings(agent_name=X, "
                 "learning_type=Y) FIRST; if a similar pattern exists, update its "
@@ -2011,7 +2015,8 @@ class LeanMCPInterface:
             "description": (
                 "Create a reasoning narrative notebook for this agent. "
                 "**SYSTEM**: agent — global cross-project pattern library; agent_name "
-                "MUST match ~/.claude/agents/{type}/{name}.md (validated). "
+                "MUST match ~/.claude/agents/{type}/{name}.md (validated; built-in "
+                "Claude Code agent types such as Explore or Bash are exempt). "
                 "**TIER**: notebook — reasoning narrative recording abandoned paths, "
                 "hypotheses, and context that lets future readers judge whether stored "
                 "decisions/learnings are still valid. Use agent_query_notebooks first "
@@ -2376,7 +2381,8 @@ class LeanMCPInterface:
                         "Global cross-project agent pattern library. Use when refining "
                         "how YOU (the agent) approach a class of problem regardless of "
                         "project. agent_name is validated against "
-                        "~/.claude/agents/{type}/{name}.md."
+                        "~/.claude/agents/{type}/{name}.md (built-in Claude Code "
+                        "agent types are exempt)."
                     ),
                     "knowledge_*": "Cross-project searchable knowledge base.",
                 },

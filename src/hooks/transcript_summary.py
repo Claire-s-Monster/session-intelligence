@@ -57,6 +57,17 @@ from __future__ import annotations
 
 import json
 import os
+import time
+
+# Issue #254: re-read attempts/delay when the transcript may be mid-flush.
+FLUSH_RETRY_ATTEMPTS = 3
+FLUSH_RETRY_DELAY_S = 0.15
+
+
+def _sleep(seconds: float) -> None:
+    """Indirection so tests can monkeypatch the flush-wait."""
+    time.sleep(seconds)
+
 
 # Issue #181: the tool whose successful result is the agent's final answer.
 _HANDBACK_TOOL_NAME = "SubagentHandback"
@@ -97,12 +108,41 @@ def summarize_transcript(path: str) -> dict:
     if not os.path.exists(path):
         return _indeterminate_result(f"transcript path does not exist: {path}")
 
+    result, truncated = _read_and_summarize(path)
+    # Issue #254: SubagentStop can fire before the final assistant text is
+    # flushed. A truncated trailing line, or rule (b) with no errors, is
+    # ambiguous -- re-read a few times before committing to a verdict.
+    for _ in range(FLUSH_RETRY_ATTEMPTS):
+        if not _is_ambiguous(result, truncated):
+            return result
+        _sleep(FLUSH_RETRY_DELAY_S)
+        result, truncated = _read_and_summarize(path)
+
+    if truncated and result["success"] is not None:
+        result = {**result, "success": None}
+    return result
+
+
+def _is_ambiguous(result: dict, truncated: bool) -> bool:
+    """True if the verdict may change once the transcript is fully flushed."""
+    if result["success"] is None:
+        return False
+    return truncated or (result["success"] is False and not result["errors"])
+
+
+def _read_and_summarize(path: str) -> tuple[dict, bool]:
+    """Read the file once; return (summary, trailing_line_truncated)."""
     try:
         with open(path, encoding="utf-8") as handle:
             raw_lines = handle.readlines()
     except OSError as exc:
-        return _indeterminate_result(f"could not read transcript: {exc}")
+        return _indeterminate_result(f"could not read transcript: {exc}"), False
+    return _summarize_lines(raw_lines)
 
+
+def _summarize_lines(raw_lines: list[str]) -> tuple[dict, bool]:
+    """Summarize already-read lines; flag a malformed LAST non-empty line."""
+    last_line_failed = False
     tool_count = 0
     tools_used: list[str] = []
     errors: list[str] = []
@@ -132,8 +172,10 @@ def summarize_transcript(path: str) -> dict:
         try:
             entry = json.loads(line)
         except (ValueError, TypeError):
+            last_line_failed = True
             continue
 
+        last_line_failed = False
         entries_parsed += 1
         if not isinstance(entry, dict):
             continue
@@ -212,7 +254,10 @@ def summarize_transcript(path: str) -> dict:
                 saw_text_since_last_tool_event = True
 
     if entries_parsed == 0:
-        return _indeterminate_result("no usable entries found in transcript")
+        return (
+            _indeterminate_result("no usable entries found in transcript"),
+            last_line_failed,
+        )
 
     # Issue #175: final-state judgment, not "any error anywhere => False".
     if last_tool_result_is_error:
@@ -222,7 +267,7 @@ def summarize_transcript(path: str) -> dict:
     else:
         success = True
 
-    return {
+    summary = {
         "tool_count": tool_count,
         "tools_used": tools_used,
         "errors": errors,
@@ -231,3 +276,4 @@ def summarize_transcript(path: str) -> dict:
         "entries_parsed": entries_parsed,
         "parse_error": None,
     }
+    return summary, last_line_failed

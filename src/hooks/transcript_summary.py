@@ -108,40 +108,47 @@ def summarize_transcript(path: str) -> dict:
     if not os.path.exists(path):
         return _indeterminate_result(f"transcript path does not exist: {path}")
 
-    result, truncated = _read_and_summarize(path)
+    result, truncated, no_final = _read_and_summarize(path)
     # Issue #254: SubagentStop can fire before the final assistant text is
-    # flushed. A truncated trailing line, or rule (b) with no errors, is
-    # ambiguous -- re-read a few times before committing to a verdict.
+    # flushed. A truncated trailing line, or rule (b) (no final answer after
+    # the last tool activity, last result not an error), is ambiguous --
+    # re-read a few times before committing to a verdict. Earlier recovered
+    # errors do not make rule (b) final.
     for _ in range(FLUSH_RETRY_ATTEMPTS):
-        if not _is_ambiguous(result, truncated):
+        if not (truncated or no_final):
             return result
         _sleep(FLUSH_RETRY_DELAY_S)
-        result, truncated = _read_and_summarize(path)
+        result, truncated, no_final = _read_and_summarize(path)
 
-    if truncated and result["success"] is not None:
-        result = {**result, "success": None}
+    if truncated:
+        result = {
+            **result,
+            "success": None,
+            "parse_error": result.get("parse_error")
+            or "transcript trailing line still truncated after retries",
+        }
     return result
 
 
-def _is_ambiguous(result: dict, truncated: bool) -> bool:
-    """True if the verdict may change once the transcript is fully flushed."""
-    if result["success"] is None:
-        return False
-    return truncated or (result["success"] is False and not result["errors"])
-
-
-def _read_and_summarize(path: str) -> tuple[dict, bool]:
-    """Read the file once; return (summary, trailing_line_truncated)."""
+def _read_and_summarize(path: str) -> tuple[dict, bool, bool]:
+    """Read the file once; return (summary, trailing_truncated, rule_b)."""
     try:
-        with open(path, encoding="utf-8") as handle:
+        # errors="replace": a concurrent write can leave the file ending
+        # mid-multibyte-character; that must surface as a truncated trailing
+        # line (retried), not a UnicodeDecodeError.
+        with open(path, encoding="utf-8", errors="replace") as handle:
             raw_lines = handle.readlines()
     except OSError as exc:
-        return _indeterminate_result(f"could not read transcript: {exc}"), False
+        return _indeterminate_result(f"could not read transcript: {exc}"), False, False
     return _summarize_lines(raw_lines)
 
 
-def _summarize_lines(raw_lines: list[str]) -> tuple[dict, bool]:
-    """Summarize already-read lines; flag a malformed LAST non-empty line."""
+def _summarize_lines(raw_lines: list[str]) -> tuple[dict, bool, bool]:
+    """Summarize already-read lines.
+
+    Returns (summary, last non-empty line malformed, rule (b) fired with the
+    last tool_result not an error).
+    """
     last_line_failed = False
     tool_count = 0
     tools_used: list[str] = []
@@ -257,13 +264,16 @@ def _summarize_lines(raw_lines: list[str]) -> tuple[dict, bool]:
         return (
             _indeterminate_result("no usable entries found in transcript"),
             last_line_failed,
+            False,
         )
 
     # Issue #175: final-state judgment, not "any error anywhere => False".
+    rule_b = False
     if last_tool_result_is_error:
         success = False
     elif any_tool_event and not saw_text_since_last_tool_event:
         success = False
+        rule_b = True
     else:
         success = True
 
@@ -276,4 +286,4 @@ def _summarize_lines(raw_lines: list[str]) -> tuple[dict, bool]:
         "entries_parsed": entries_parsed,
         "parse_error": None,
     }
-    return summary, last_line_failed
+    return summary, last_line_failed, rule_b

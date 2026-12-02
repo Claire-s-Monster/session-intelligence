@@ -446,6 +446,12 @@ class DatabaseBackend(Protocol):
 
         Returns a dict with "total_sessions_scanned" (int) and "agents" (list of
         per-agent-type stat dicts).
+
+        Issue #255: "invocations" counts only terminal executions (status in
+        models.session_models.TERMINAL_EXECUTION_STATUSES). 'abandoned' rows
+        are excluded entirely, 'indeterminate' rows are reported under
+        "indeterminate", and non-terminal rows ('running', 'pending', ...)
+        are reported under "in_progress" rather than as invocations.
         """
         ...
 

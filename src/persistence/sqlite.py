@@ -19,7 +19,7 @@ from typing import Any
 
 import aiosqlite
 
-from models.session_models import INTERNAL_AGENT_NAMES
+from models.session_models import INTERNAL_AGENT_NAMES, TERMINAL_EXECUTION_STATUSES
 
 from . import transfer
 from .base import (
@@ -1566,7 +1566,7 @@ class SQLiteBackend(BaseDatabaseBackend):
             """
             SELECT agent_type, agent_name, status, performance, started_at, completed_at
             FROM agent_executions
-            WHERE started_at >= ? AND status != 'abandoned'
+            WHERE started_at >= ? AND status IS NOT 'abandoned'
             ORDER BY started_at DESC
             """,
             (cutoff,),
@@ -1598,6 +1598,7 @@ class SQLiteBackend(BaseDatabaseBackend):
                     "successes": 0,
                     "failures": 0,
                     "indeterminate": 0,
+                    "in_progress": 0,
                     "duration_ms_total": 0.0,
                     "duration_ms_count": 0,
                     "last_used": started_at,
@@ -1609,8 +1610,12 @@ class SQLiteBackend(BaseDatabaseBackend):
             # invocations/successes/failures or the duration average -- only
             # their own counter, so success_rate isn't deflated by unknown
             # outcomes.
+            # Issue #255: only terminal statuses count as invocations;
+            # running/pending/etc. are tallied as in_progress.
             if status == "indeterminate":
                 entry["indeterminate"] += 1
+            elif status not in TERMINAL_EXECUTION_STATUSES:
+                entry["in_progress"] += 1
             else:
                 entry["invocations"] += 1
 
@@ -1642,6 +1647,7 @@ class SQLiteBackend(BaseDatabaseBackend):
                     "successes": entry["successes"],
                     "failures": entry["failures"],
                     "indeterminate": entry["indeterminate"],
+                    "in_progress": entry["in_progress"],
                     "avg_duration_ms": avg_duration_ms,
                     "last_used": entry["last_used"],
                 }

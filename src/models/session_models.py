@@ -110,6 +110,22 @@ class ExecutionStatus(StrEnum):
     INDETERMINATE = "indeterminate"  # Issue #138: agent_stop reported no parseable outcome
 
 
+# Issue #255: statuses that count as a finished invocation in get_agent_stats
+# (both backends). Includes the legacy 'completed'/'failed' spellings the stats
+# aggregation has always accepted. 'indeterminate' and 'abandoned' are
+# terminal but excluded separately; 'pending'/'running' (and anything else
+# unrecognised) are in progress and reported via "in_progress".
+TERMINAL_EXECUTION_STATUSES = frozenset(
+    {
+        ExecutionStatus.SUCCESS.value,
+        ExecutionStatus.ERROR.value,
+        ExecutionStatus.SKIPPED.value,
+        "completed",
+        "failed",
+    }
+)
+
+
 class ImpactLevel(StrEnum):
     """Decision impact level enumeration."""
 

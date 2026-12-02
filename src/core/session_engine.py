@@ -6637,6 +6637,7 @@ class SessionIntelligenceEngine:
                     "successes": successes,
                     "failures": entry["failures"],
                     "indeterminate": entry.get("indeterminate", 0),
+                    "in_progress": entry.get("in_progress", 0),
                     "success_rate": round(successes / invocations, 2) if invocations else 0.0,
                     "avg_duration_ms": entry["avg_duration_ms"],
                     "last_used": entry["last_used"],

@@ -28,7 +28,7 @@ try:
 except ImportError:
     asyncpg = None  # type: ignore
 
-from models.session_models import INTERNAL_AGENT_NAMES, server_cwd
+from models.session_models import INTERNAL_AGENT_NAMES, TERMINAL_EXECUTION_STATUSES, server_cwd
 
 from . import transfer
 from .base import (
@@ -2167,6 +2167,7 @@ class PostgreSQLBackend(BaseDatabaseBackend):
                     "successes": 0,
                     "failures": 0,
                     "indeterminate": 0,
+                    "in_progress": 0,
                     "duration_ms_total": 0.0,
                     "duration_ms_count": 0,
                     "last_used": started_at_str,
@@ -2178,8 +2179,12 @@ class PostgreSQLBackend(BaseDatabaseBackend):
             # invocations/successes/failures or the duration average -- only
             # their own counter, so success_rate isn't deflated by unknown
             # outcomes.
+            # Issue #255: only terminal statuses count as invocations;
+            # running/pending/etc. are tallied as in_progress.
             if status == "indeterminate":
                 entry["indeterminate"] += 1
+            elif status not in TERMINAL_EXECUTION_STATUSES:
+                entry["in_progress"] += 1
             else:
                 entry["invocations"] += 1
 
@@ -2210,6 +2215,7 @@ class PostgreSQLBackend(BaseDatabaseBackend):
                     "successes": entry["successes"],
                     "failures": entry["failures"],
                     "indeterminate": entry["indeterminate"],
+                    "in_progress": entry["in_progress"],
                     "avg_duration_ms": avg_duration_ms,
                     "last_used": entry["last_used"],
                 }

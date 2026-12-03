@@ -28,7 +28,12 @@ try:
 except ImportError:
     asyncpg = None  # type: ignore
 
-from models.session_models import INTERNAL_AGENT_NAMES, TERMINAL_EXECUTION_STATUSES, server_cwd
+from models.session_models import (
+    INTERNAL_AGENT_NAMES,
+    TERMINAL_EXECUTION_STATUSES,
+    display_agent_key,
+    server_cwd,
+)
 
 from . import transfer
 from .base import (
@@ -2005,6 +2010,11 @@ class PostgreSQLBackend(BaseDatabaseBackend):
              last_seen_at, status, execution_steps, performance, errors)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
             ON CONFLICT (id) DO UPDATE SET
+                agent_type = CASE
+                    WHEN EXCLUDED.agent_type IS NULL OR EXCLUDED.agent_type IN ('', 'unknown')
+                    THEN agent_executions.agent_type
+                    ELSE EXCLUDED.agent_type
+                END,
                 completed_at = EXCLUDED.completed_at,
                 last_seen_at = EXCLUDED.last_seen_at,
                 status = EXCLUDED.status,
@@ -2148,7 +2158,7 @@ class PostgreSQLBackend(BaseDatabaseBackend):
         stats_map: dict[str, dict[str, Any]] = {}
         for row in rows:
             row_dict = dict(row)
-            agent_type = row_dict.get("agent_type") or row_dict.get("agent_name") or "unknown"
+            agent_type = display_agent_key(row_dict.get("agent_type"), row_dict.get("agent_name"))
             status = row_dict.get("status") or ""
             started_at = row_dict.get("started_at")
             # asyncpg returns datetime objects for TIMESTAMPTZ; normalise to ISO string

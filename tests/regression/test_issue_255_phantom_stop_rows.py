@@ -104,6 +104,20 @@ async def test_stop_with_no_start_and_only_errors_is_recorded(engine):
 
 
 @pytest.mark.regression
+async def test_stop_with_no_start_and_only_tool_count_is_recorded(engine):
+    session_id = await _seed_session(engine)
+
+    result = await engine.session_track_execution(
+        session_id=session_id,
+        agent_name="counted-no-start",
+        step_data={"phase": "agent_stop", "agent_type": "orchestrator", "tool_count": 3},
+    )
+
+    assert result.status == "success"
+    assert len(_executions(engine, session_id, "counted-no-start")) == 1
+
+
+@pytest.mark.regression
 async def test_normal_start_then_stop_for_orchestrator_is_success(engine):
     start = await engine.session_track_execution(
         session_id=None,
@@ -162,6 +176,7 @@ async def test_unknown_type_no_start_108_behaviour_unchanged(engine):
         step_data={"phase": "agent_stop", "agent_type": "", "success": True},
     )
     assert result.status == "ignored-no-start"
+    assert _executions(engine, session_id, "ghost") == []
 
     fake_session_id = str(uuid.uuid4())
     result2 = await engine.session_track_execution(

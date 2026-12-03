@@ -1767,9 +1767,11 @@ class SessionIntelligenceEngine:
     @staticmethod
     def _stop_has_evidence(step_data: dict[str, Any]) -> bool:
         """True if an agent_stop reports an outcome, tools, or errors (#255)."""
+        tool_count = step_data.get("tool_count")
         return bool(
             step_data.get("success") is not None
             or step_data.get("tools_used")
+            or (isinstance(tool_count, int) and tool_count > 0)
             or step_data.get("errors")
             or step_data.get("error_count")
         )
@@ -1945,7 +1947,6 @@ class SessionIntelligenceEngine:
         if (
             step_data.get("phase") == "agent_stop"
             and agent_name not in INTERNAL_AGENT_NAMES
-            and agent_name not in self._agent_type_cache
             and not self._stop_has_evidence(step_data)
         ):
             cached_session = self.session_cache.get(session_id)

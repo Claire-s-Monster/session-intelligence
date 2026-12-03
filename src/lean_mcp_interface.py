@@ -646,7 +646,10 @@ class LeanMCPInterface:
                     "session_id": {"type": "string", "description": "Session to read"},
                     "agent_name": {
                         "type": "string",
-                        "description": "Only steps of this agent (optional)",
+                        "description": (
+                            "Only steps of runs whose agent_name (per-run id) or "
+                            "agent_type equals this value (optional)"
+                        ),
                     },
                     "limit": {
                         "type": "integer",

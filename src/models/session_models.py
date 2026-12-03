@@ -85,6 +85,20 @@ def normalize_summary(summary: str | None) -> str | None:
 # INDETERMINATE rather than ABANDONED and kept out of duration averages.
 INTERNAL_AGENT_NAMES = frozenset({"task-manager", "bash-executor"})
 
+
+def display_agent_key(agent_type: str | None, agent_name: str | None) -> str:
+    """Grouping/display key for an agent run.
+
+    agent_name is per-run (hook agent id) and must stay so for start/stop
+    pairing; stats and listings group by the real agent type instead.
+    """
+    if agent_name in INTERNAL_AGENT_NAMES:
+        return str(agent_name)
+    if agent_type and agent_type not in {"unknown", "internal"}:
+        return agent_type
+    return agent_name or "unknown"
+
+
 # ===== ENUMS =====
 
 

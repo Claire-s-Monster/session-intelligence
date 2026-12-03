@@ -87,6 +87,7 @@ from models.session_models import (
     SolutionResult,
     SolutionSearchResult,
     WorkflowResult,
+    display_agent_key,
     is_healable_path,
     is_server_cwd_stamped,
     normalize_summary,
@@ -1710,6 +1711,8 @@ class SessionIntelligenceEngine:
             "recent_agents": [
                 {
                     "agent_name": a.agent_name,
+                    "agent_type": a.agent_type,
+                    "display_name": display_agent_key(a.agent_type, a.agent_name),
                     "status": a.status.value,
                     "step_count": len(a.execution_steps),
                     "error_count": len(a.errors),
@@ -1741,7 +1744,7 @@ class SessionIntelligenceEngine:
 
         steps: list[dict[str, Any]] = []
         for agent_exec in session.agents_executed:
-            if agent_name and agent_exec.agent_name != agent_name:
+            if agent_name and agent_name not in (agent_exec.agent_name, agent_exec.agent_type):
                 continue
             for step in agent_exec.execution_steps:
                 row = step.model_dump(
@@ -2216,8 +2219,9 @@ class SessionIntelligenceEngine:
             ):
                 agent_execution.status = terminal_status
             agent_execution.completed = completed_at
-            if resolved_agent_type != "unknown" and not (
-                agent_execution.agent_type and agent_execution.agent_type != "unknown"
+            if resolved_agent_type not in ("unknown", "internal") and (
+                not agent_execution.agent_type
+                or agent_execution.agent_type in ("unknown", "internal")
             ):
                 agent_execution.agent_type = resolved_agent_type
 

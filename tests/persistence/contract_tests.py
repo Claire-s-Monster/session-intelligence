@@ -701,6 +701,19 @@ class PersistenceContractTests:
         assert len(results) >= 1
         assert all(r["session_id"] == s["id"] for r in results)
 
+    async def test_agent_execution_resave_backfills_agent_type(self, backend):
+        s = _session()
+        await backend.save_session(s)
+        e = _agent_execution(session_id=s["id"], agent_name="a250625f36c220980")
+        e["agent_type"] = None
+        await backend.save_agent_execution(e)
+
+        e["agent_type"] = "micro-survey"
+        await backend.save_agent_execution(e)
+
+        rows = await backend.query_agent_executions(session_id=s["id"])
+        assert [r["agent_type"] for r in rows] == ["micro-survey"]
+
     async def test_persist_batch_writes_everything(self, backend):
         s = _session()
         d = _decision(session_id=s["id"])

@@ -19,7 +19,11 @@ from typing import Any
 
 import aiosqlite
 
-from models.session_models import INTERNAL_AGENT_NAMES, TERMINAL_EXECUTION_STATUSES
+from models.session_models import (
+    INTERNAL_AGENT_NAMES,
+    TERMINAL_EXECUTION_STATUSES,
+    display_agent_key,
+)
 
 from . import transfer
 from .base import (
@@ -1585,7 +1589,7 @@ class SQLiteBackend(BaseDatabaseBackend):
         stats_map: dict[str, dict[str, Any]] = {}
         for row in rows:
             row_dict = dict(row)
-            agent_type = row_dict.get("agent_type") or row_dict.get("agent_name") or "unknown"
+            agent_type = display_agent_key(row_dict.get("agent_type"), row_dict.get("agent_name"))
             status = row_dict.get("status") or ""
             started_at = row_dict.get("started_at") or ""
 

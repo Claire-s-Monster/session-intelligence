@@ -122,6 +122,10 @@ DEFAULT_TRANSFER_ENTRIES = 200
 # `agent_type`. Sessions tracked under these names are resolved to
 # agent_type "internal" instead of persisting "unknown".
 
+# Issue #265: session statuses after which an internal-agent step is a "late
+# write". failed/recovered are deliberately excluded (same as #218).
+LATE_WRITE_SESSION_STATUSES = frozenset({SessionStatus.COMPLETED, SessionStatus.ABANDONED})
+
 
 def usable_project_path(candidate: str | None) -> str | None:
     """Return a caller-supplied project_path only if it is trustworthy here.
@@ -2112,12 +2116,51 @@ class SessionIntelligenceEngine:
                 agent_name, raw_agent_type or "unknown"
             )
 
+        # Issue #265: an internal pseudo-agent step arriving after the session
+        # ended (the hook records the finalize call itself, and conversations
+        # continue after finalize) must not leave a RUNNING row that nothing
+        # will ever close. Neither reopen the session nor drop the step: fold
+        # it into one already-INDETERMINATE execution per agent name, started
+        # at or after the session end (the row finalize reconcile closed
+        # started before it, so it is never mistaken for a late row).
+        late_internal = (
+            agent_name in INTERNAL_AGENT_NAMES and session.status in LATE_WRITE_SESSION_STATUSES
+        )
+        if late_internal:
+            execution_step.status = ExecutionStatus.INDETERMINATE
+            execution_step.completed = started_at
+
         # Find or create agent execution
         agent_execution = None
-        for agent_exec in session.agents_executed:
-            if agent_exec.agent_name == agent_name and agent_exec.status == ExecutionStatus.RUNNING:
-                agent_execution = agent_exec
-                break
+        if late_internal:
+            if session.completed is None:
+                # An abandoned session may have no end timestamp. Stamp the
+                # boundary now so rows that predate the late write (including
+                # historical INDETERMINATE ones) are never reused, while
+                # later late steps still share the one row created below.
+                session.completed = started_at
+            ended_at = session.completed
+            if ended_at.tzinfo is None:
+                ended_at = ended_at.replace(tzinfo=UTC)
+            for agent_exec in reversed(session.agents_executed):
+                exec_started = agent_exec.started
+                if exec_started.tzinfo is None:
+                    exec_started = exec_started.replace(tzinfo=UTC)
+                if (
+                    agent_exec.agent_name == agent_name
+                    and agent_exec.status == ExecutionStatus.INDETERMINATE
+                    and exec_started >= ended_at
+                ):
+                    agent_execution = agent_exec
+                    break
+        else:
+            for agent_exec in session.agents_executed:
+                if (
+                    agent_exec.agent_name == agent_name
+                    and agent_exec.status == ExecutionStatus.RUNNING
+                ):
+                    agent_execution = agent_exec
+                    break
 
         # Issue #174: Claude Code can fire SubagentStop twice for one agent
         # (before and after the SubagentHandback). The first stop already moved
@@ -2140,7 +2183,10 @@ class SessionIntelligenceEngine:
                 agent_name=agent_name,
                 agent_type=resolved_agent_type,
                 execution_id=f"{agent_name}-{uuid.uuid4().hex[:8]}",
-                started=datetime.now(UTC),
+                started=started_at if late_internal else datetime.now(UTC),
+                status=(
+                    ExecutionStatus.INDETERMINATE if late_internal else ExecutionStatus.RUNNING
+                ),
                 context=AgentContext(
                     session_id=session_id,
                     project_path=session.project_path,
@@ -2149,6 +2195,9 @@ class SessionIntelligenceEngine:
                 performance=AgentPerformance(),
             )
             session.agents_executed.append(agent_execution)
+
+        if late_internal:
+            agent_execution.completed = started_at
 
         # Issue #82: bump the execution's own heartbeat too, whether it was
         # just created above or is an existing RUNNING execution receiving
@@ -2159,7 +2208,9 @@ class SessionIntelligenceEngine:
         if is_agent_stop:
             # Issue #174: an INDETERMINATE late stop must not overwrite an
             # already-determinate (SUCCESS/ERROR) status from a folded stop.
-            if not (
+            # Issue #265: a late internal stop stays INDETERMINATE so the one
+            # late row keeps being reused and never reports a determinate outcome.
+            if not late_internal and not (
                 terminal_status == ExecutionStatus.INDETERMINATE
                 and agent_execution.status in (ExecutionStatus.SUCCESS, ExecutionStatus.ERROR)
             ):

@@ -2012,6 +2012,9 @@ class PostgreSQLBackend(BaseDatabaseBackend):
             ON CONFLICT (id) DO UPDATE SET
                 agent_type = CASE
                     WHEN EXCLUDED.agent_type IS NULL OR EXCLUDED.agent_type IN ('', 'unknown')
+                      OR (EXCLUDED.agent_type = 'internal'
+                          AND agent_executions.agent_type IS NOT NULL
+                          AND agent_executions.agent_type NOT IN ('', 'unknown', 'internal'))
                     THEN agent_executions.agent_type
                     ELSE EXCLUDED.agent_type
                 END,
@@ -2058,7 +2061,12 @@ class PostgreSQLBackend(BaseDatabaseBackend):
                 last_seen_at = $4,
                 status = $5,
                 performance = $6,
-                errors = $7
+                errors = $7,
+                agent_type = CASE
+                    WHEN $9::text IS NULL OR $9::text IN ('', 'unknown', 'internal')
+                    THEN agent_type
+                    ELSE $9::text
+                END
             WHERE id = $1
               AND jsonb_typeof(execution_steps) = 'array'
               AND jsonb_array_length(execution_steps) = $8
@@ -2071,6 +2079,7 @@ class PostgreSQLBackend(BaseDatabaseBackend):
             json.dumps(execution_data.get("performance", {}), default=str),
             json.dumps(execution_data.get("errors", []), default=str),
             int(execution_data["_append_from"]),
+            execution_data.get("agent_type"),
         )
         return result == "UPDATE 1"
 

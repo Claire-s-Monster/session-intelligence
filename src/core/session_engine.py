@@ -2219,8 +2219,9 @@ class SessionIntelligenceEngine:
             ):
                 agent_execution.status = terminal_status
             agent_execution.completed = completed_at
-            if resolved_agent_type != "unknown" and not (
-                agent_execution.agent_type and agent_execution.agent_type != "unknown"
+            if resolved_agent_type not in ("unknown", "internal") and (
+                not agent_execution.agent_type
+                or agent_execution.agent_type in ("unknown", "internal")
             ):
                 agent_execution.agent_type = resolved_agent_type
 

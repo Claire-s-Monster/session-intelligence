@@ -169,6 +169,24 @@ async def test_stop_time_type_backfill_persists(engine):
 
 
 @pytest.mark.regression
+async def test_internal_placeholder_type_is_backfilled_at_stop(engine):
+    start = await engine.session_track_execution(
+        session_id=None,
+        agent_name="a43",
+        step_data={"phase": "agent_start", "agent_type": "internal"},
+        allow_unbound=True,
+    )
+    await engine.session_track_execution(
+        session_id=start.session_id,
+        agent_name="a43",
+        step_data={"phase": "agent_stop", "agent_type": "micro-survey", "success": True},
+        allow_unbound=True,
+    )
+    execs = engine.session_cache[start.session_id].agents_executed
+    assert [a.agent_type for a in execs] == ["micro-survey"]
+
+
+@pytest.mark.regression
 async def test_session_get_steps_filters_by_type_or_name(engine):
     sid = await _run(engine, None, "a250625f36c220980", "micro-survey")
     await _run(engine, sid, "other-run", "focused-code-modifier")

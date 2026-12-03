@@ -47,4 +47,37 @@ WHERE (agent_name IN ('task-manager', 'bash-executor') OR agent_type = 'internal
 GROUP BY date_trunc('week', started_at)
 ORDER BY week_start;
 
+\echo '== 5. RUNNING internal rows in completed sessions: execution vs session completion (sessions.ended_at) =='
+SELECT CASE
+         WHEN s.ended_at IS NULL THEN 'session_completed_at_null'
+         WHEN ae.started_at > s.ended_at THEN 'started_after_session_completed'
+         ELSE 'started_before_session_completed'
+       END AS bucket,
+       count(*) AS n,
+       min(ae.started_at - s.ended_at) AS min_gap,
+       max(ae.started_at - s.ended_at) AS max_gap
+FROM agent_executions ae
+JOIN sessions s ON s.id = ae.session_id
+WHERE (ae.agent_name IN ('task-manager', 'bash-executor') OR ae.agent_type = 'internal')
+  AND ae.status = 'running'
+  AND s.status = 'completed'
+GROUP BY bucket
+ORDER BY n DESC;
+
+\echo '== 6. Same rows: session last_seen_at vs completion (no steps table exists; steps are the JSONB execution_steps column) =='
+SELECT CASE
+         WHEN s.ended_at IS NULL THEN 'session_completed_at_null'
+         WHEN ae.started_at > s.ended_at THEN 'started_after_session_completed'
+         ELSE 'started_before_session_completed'
+       END AS bucket,
+       count(*) AS n,
+       count(*) FILTER (WHERE s.last_seen_at > s.ended_at) AS session_last_seen_after_completed
+FROM agent_executions ae
+JOIN sessions s ON s.id = ae.session_id
+WHERE (ae.agent_name IN ('task-manager', 'bash-executor') OR ae.agent_type = 'internal')
+  AND ae.status = 'running'
+  AND s.status = 'completed'
+GROUP BY bucket
+ORDER BY n DESC;
+
 ROLLBACK;

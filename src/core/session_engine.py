@@ -2133,8 +2133,14 @@ class SessionIntelligenceEngine:
         # Find or create agent execution
         agent_execution = None
         if late_internal:
+            if session.completed is None:
+                # An abandoned session may have no end timestamp. Stamp the
+                # boundary now so rows that predate the late write (including
+                # historical INDETERMINATE ones) are never reused, while
+                # later late steps still share the one row created below.
+                session.completed = started_at
             ended_at = session.completed
-            if ended_at is not None and ended_at.tzinfo is None:
+            if ended_at.tzinfo is None:
                 ended_at = ended_at.replace(tzinfo=UTC)
             for agent_exec in reversed(session.agents_executed):
                 exec_started = agent_exec.started
@@ -2143,7 +2149,7 @@ class SessionIntelligenceEngine:
                 if (
                     agent_exec.agent_name == agent_name
                     and agent_exec.status == ExecutionStatus.INDETERMINATE
-                    and (ended_at is None or exec_started >= ended_at)
+                    and exec_started >= ended_at
                 ):
                     agent_execution = agent_exec
                     break
@@ -2177,7 +2183,7 @@ class SessionIntelligenceEngine:
                 agent_name=agent_name,
                 agent_type=resolved_agent_type,
                 execution_id=f"{agent_name}-{uuid.uuid4().hex[:8]}",
-                started=datetime.now(UTC),
+                started=started_at if late_internal else datetime.now(UTC),
                 status=(
                     ExecutionStatus.INDETERMINATE if late_internal else ExecutionStatus.RUNNING
                 ),
@@ -2202,7 +2208,9 @@ class SessionIntelligenceEngine:
         if is_agent_stop:
             # Issue #174: an INDETERMINATE late stop must not overwrite an
             # already-determinate (SUCCESS/ERROR) status from a folded stop.
-            if not (
+            # Issue #265: a late internal stop stays INDETERMINATE so the one
+            # late row keeps being reused and never reports a determinate outcome.
+            if not late_internal and not (
                 terminal_status == ExecutionStatus.INDETERMINATE
                 and agent_execution.status in (ExecutionStatus.SUCCESS, ExecutionStatus.ERROR)
             ):

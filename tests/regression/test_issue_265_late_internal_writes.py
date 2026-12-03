@@ -80,6 +80,8 @@ async def test_late_internal_step_goes_to_one_indeterminate_row(engine):
     assert late[0].status == ExecutionStatus.INDETERMINATE
     assert late[0].completed is not None
     assert len(late[0].execution_steps) == 1
+    assert [c.command for c in late[0].execution_steps[0].commands_executed] == ["late-1"]
+    assert late[0].completed >= late[0].started
 
 
 @pytest.mark.regression
@@ -93,8 +95,54 @@ async def test_three_late_steps_reuse_one_row(engine):
     assert len(late) == 1
     assert len(late[0].execution_steps) == 3
     assert [s.step_number for s in late[0].execution_steps] == [1, 2, 3]
+    assert [[c.command for c in s.commands_executed] for s in late[0].execution_steps] == [
+        ["late-0"],
+        ["late-1"],
+        ["late-2"],
+    ]
     assert late[0].status == ExecutionStatus.INDETERMINATE
     assert engine.session_cache[session_id].status == SessionStatus.COMPLETED
+
+
+@pytest.mark.regression
+async def test_late_stop_stays_indeterminate_and_row_is_reused(engine):
+    session_id = await _finalized_session(engine)
+
+    await _step(engine, session_id, "bash-executor", "late-0")
+    await engine.session_track_execution(
+        session_id=session_id,
+        agent_name="bash-executor",
+        step_data={"phase": "agent_stop", "agent_type": "internal", "success": True},
+    )
+    await _step(engine, session_id, "bash-executor", "late-2")
+
+    late = _late(engine, session_id, "bash-executor")
+    assert len(late) == 1
+    assert late[0].status == ExecutionStatus.INDETERMINATE
+    assert len(late[0].execution_steps) == 3
+
+
+@pytest.mark.regression
+async def test_abandoned_session_without_completed_does_not_reuse_history(engine):
+    session_id = await _finalized_session(engine)
+    # First late step loads the session back into the cache and creates an
+    # INDETERMINATE row that now plays the part of pre-abandonment history.
+    await _step(engine, session_id, "bash-executor", "history")
+    session = engine.session_cache[session_id]
+    session.status = SessionStatus.ABANDONED
+    session.completed = None
+    history = _executions(engine, session_id, "bash-executor")[-1]
+    assert history.status == ExecutionStatus.INDETERMINATE
+    before = len(history.execution_steps)
+
+    await _step(engine, session_id, "bash-executor", "late-0")
+    await _step(engine, session_id, "bash-executor", "late-1")
+
+    rows = _executions(engine, session_id, "bash-executor")
+    assert len(history.execution_steps) == before
+    assert len(rows[-1].execution_steps) == 2
+    assert rows[-1] is not history
+    assert rows[-1].status == ExecutionStatus.INDETERMINATE
 
 
 @pytest.mark.regression

@@ -24,6 +24,8 @@ from typing import Any
 
 from fastmcp import FastMCP
 
+from board_tools import build_board_registry
+from core.board_engine import BoardEngine
 from core.session_engine import SessionIntelligenceEngine
 from models.session_models import *  # noqa: F403
 from models.session_models import SUMMARY_MAX_CHARS
@@ -60,6 +62,8 @@ class LeanMCPInterface:
 
     def __init__(self, session_engine: SessionIntelligenceEngine):
         self.session_engine = session_engine
+        # Reads session_engine.database lazily: it can be attached after startup.
+        self.board_engine = BoardEngine(lambda: self.session_engine.database)
         self.app = FastMCP("session-intelligence-lean")
 
         # Tool registry: maps tool names to their implementations and metadata
@@ -2195,6 +2199,9 @@ class LeanMCPInterface:
                 {"agent_name": "focused-quality-resolver", "query": "import sorting", "limit": 10},
             ],
         }
+
+        # Round-table board tools (board_*), one registry for stdio and HTTP.
+        registry.update(build_board_registry(self.board_engine, self._wrap_async_tool))
 
         return registry
 

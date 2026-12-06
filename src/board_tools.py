@@ -1,0 +1,275 @@
+"""Registry entries for the round-table board_* tools.
+
+Merged into LeanMCPInterface.tool_registry, so both the stdio meta-tool and the
+HTTP transport dispatch them through the same implementations.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+from core.board_engine import BoardEngine
+from models.session_models import SUMMARY_MAX_CHARS
+
+CALLER_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "description": (
+        "Who is calling. session_uuid comes from the environment, session_name and "
+        "session_ref from the ListAgents header. Each call refreshes the registry row."
+    ),
+    "properties": {
+        "session_uuid": {"type": "string"},
+        "session_name": {"type": "string"},
+        "session_ref": {"type": "string"},
+        "project_path": {"type": "string"},
+    },
+    "required": ["session_uuid", "session_name"],
+}
+
+ADDRESS_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "description": "A ListAgents name, plus ref only when two live sessions share the name",
+    "properties": {"name": {"type": "string"}, "ref": {"type": "string"}},
+    "required": ["name"],
+}
+
+INVITEES_SCHEMA: dict[str, Any] = {"type": "array", "items": ADDRESS_SCHEMA}
+
+MODE_SCHEMA: dict[str, Any] = {
+    "type": "string",
+    "enum": ["now", "later"],
+    "default": "now",
+    "description": "now = pushed via SendMessage, later = digest only",
+}
+
+SLUG_SCHEMA: dict[str, Any] = {"type": "string", "description": "Board slug"}
+
+_ERRORS = (
+    "Errors return status=error with a `code` (non-exhaustive): invalid_caller, "
+    "invalid_params, invalid_kind, invalid_refs, unknown_board, unknown_post, "
+    "unknown_address, board_closed, not_member, not_owner, not_author, already_owner, "
+    "owner_must_transfer, not_needs_user, slug_taken, over_length, ambiguous_address."
+)
+
+_CALLER_EX = {"session_uuid": "0a1b2c3d-0000-4000-8000-000000000001", "session_name": "event-bus"}
+
+
+def _tool(
+    wrap: Callable[..., Any],
+    impl: Callable[..., Any],
+    description: str,
+    properties: dict[str, Any],
+    required: list[str],
+    examples: list[dict[str, Any]],
+) -> dict[str, Any]:
+    return {
+        "implementation": wrap(impl),
+        "domain": "board",
+        "description": description,
+        "schema": {"type": "object", "properties": properties, "required": required},
+        "examples": examples,
+    }
+
+
+def build_board_registry(
+    engine: BoardEngine, wrap: Callable[..., Any]
+) -> dict[str, dict[str, Any]]:
+    """Registry entries for every board_* tool, wrapped with `wrap` (token limits)."""
+    caller = {"caller": CALLER_SCHEMA}
+    r: dict[str, dict[str, Any]] = {}
+
+    r["board_register"] = _tool(
+        wrap,
+        engine.board_register,
+        "Round-table board: register this session's name/ref and resolve pending invites. "
+        + _ERRORS,
+        caller,
+        ["caller"],
+        [{"caller": _CALLER_EX}],
+    )
+    r["board_open"] = _tool(
+        wrap,
+        engine.board_open,
+        "Round-table board: open a board about one interface or contract and invite sessions. "
+        f"contract <= {SUMMARY_MAX_CHARS} chars (rejected, never truncated). Returns "
+        "{board_id, seq, push_to[{address, member_id, line}]}; push_to only when mode=now.",
+        {
+            **caller,
+            "slug": {"type": "string", "description": "Unique slug, e.g. hb-compat-event-api"},
+            "title": {"type": "string"},
+            "contract": {"type": "string", "maxLength": SUMMARY_MAX_CHARS},
+            "invitees": INVITEES_SCHEMA,
+            "mode": MODE_SCHEMA,
+        },
+        ["caller", "slug", "title", "contract"],
+        [
+            {
+                "caller": _CALLER_EX,
+                "slug": "hb-compat-event-api",
+                "title": "Event API compat",
+                "contract": "EventBus.publish takes Envelope",
+                "invitees": [{"name": "market-data"}],
+                "mode": "now",
+            }
+        ],
+    )
+    r["board_invite"] = _tool(
+        wrap,
+        engine.board_invite,
+        "Round-table board: any member invites more sessions (same as the invite part of "
+        "board_open).",
+        {**caller, "slug": SLUG_SCHEMA, "invitees": INVITEES_SCHEMA, "mode": MODE_SCHEMA},
+        ["caller", "slug", "invitees"],
+        [{"caller": _CALLER_EX, "slug": "hb-compat-event-api", "invitees": [{"name": "ci"}]}],
+    )
+    r["board_join"] = _tool(
+        wrap,
+        engine.board_join,
+        "Round-table board: join an open board (accepts an invite or joins fresh). "
+        "Returns unread posts like board_read.",
+        {**caller, "slug": SLUG_SCHEMA},
+        ["caller", "slug"],
+        [{"caller": _CALLER_EX, "slug": "hb-compat-event-api"}],
+    )
+    r["board_leave"] = _tool(
+        wrap,
+        engine.board_leave,
+        "Round-table board: leave a board. The owner gets owner_must_transfer.",
+        {**caller, "slug": SLUG_SCHEMA},
+        ["caller", "slug"],
+        [{"caller": _CALLER_EX, "slug": "hb-compat-event-api"}],
+    )
+    r["board_post"] = _tool(
+        wrap,
+        engine.board_post,
+        "Round-table board: post to a board you are a member of. kind update|blocked|decided|"
+        "handoff (decided is owner-only). summary <= "
+        f"{SUMMARY_MAX_CHARS} chars (rejected, never truncated). Returns {{seq, push_to[], "
+        "coalesced_count}}; send each push_to line with SendMessage, then board_mark_pushed. "
+        "A repeat with the same idempotency_key returns the original post and pushes nothing new.",
+        {
+            **caller,
+            "slug": SLUG_SCHEMA,
+            "kind": {"type": "string", "enum": ["update", "blocked", "decided", "handoff"]},
+            "summary": {"type": "string", "maxLength": SUMMARY_MAX_CHARS},
+            "what_changed": {"type": "string"},
+            "needs_user": {"type": "boolean", "default": False},
+            "refs": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "type": {"type": "string", "enum": ["commit", "pr", "path", "url"]},
+                        "value": {"type": "string"},
+                    },
+                    "required": ["type", "value"],
+                },
+            },
+            "idempotency_key": {"type": "string"},
+        },
+        ["caller", "slug", "kind", "summary"],
+        [
+            {
+                "caller": _CALLER_EX,
+                "slug": "hb-compat-event-api",
+                "kind": "blocked",
+                "summary": "Envelope has no version field",
+                "refs": [{"type": "pr", "value": "42"}],
+                "idempotency_key": "post-1",
+            }
+        ],
+    )
+    r["board_mark_pushed"] = _tool(
+        wrap,
+        engine.board_mark_pushed,
+        "Round-table board: the post's author reports which push_to member_ids were sent or "
+        "failed (failed receivers fall back to the digest).",
+        {
+            **caller,
+            "seq": {"type": "integer"},
+            "sent": {"type": "array", "items": {"type": "integer"}},
+            "failed": {"type": "array", "items": {"type": "integer"}},
+        },
+        ["caller", "seq"],
+        [{"caller": _CALLER_EX, "seq": 41, "sent": [3], "failed": [4]}],
+    )
+    r["board_owed"] = _tool(
+        wrap,
+        engine.board_owed,
+        "Round-table board: your own pushes still owed after 10 minutes, as "
+        "[{seq, slug, member_id, address, line}].",
+        caller,
+        ["caller"],
+        [{"caller": _CALLER_EX}],
+    )
+    r["board_read"] = _tool(
+        wrap,
+        engine.board_read,
+        "Round-table board: read unread posts in seq order and advance your read cursor.",
+        {
+            **caller,
+            "slug": SLUG_SCHEMA,
+            "limit": {"type": "integer", "default": 20, "minimum": 1, "maximum": 100},
+        },
+        ["caller", "slug"],
+        [{"caller": _CALLER_EX, "slug": "hb-compat-event-api", "limit": 20}],
+    )
+    r["board_resolve_needs_user"] = _tool(
+        wrap,
+        engine.board_resolve_needs_user,
+        "Round-table board: the board owner or post author marks a needs_user post resolved.",
+        {**caller, "seq": {"type": "integer"}},
+        ["caller", "seq"],
+        [{"caller": _CALLER_EX, "seq": 41}],
+    )
+    r["board_digest"] = _tool(
+        wrap,
+        engine.board_digest,
+        "Round-table board: plain-text digest for one session (at most 8 lines of 160 "
+        "chars; empty string when nothing to say). Never advances read cursors. "
+        "Result: {digest}.",
+        {"session_uuid": {"type": "string"}},
+        ["session_uuid"],
+        [{"session_uuid": _CALLER_EX["session_uuid"]}],
+    )
+    r["board_status"] = _tool(
+        wrap,
+        engine.board_status,
+        "Round-table board user view: open boards, members (name, role, project_path, unread), "
+        "open blocked posts, unresolved needs_user posts and needs_user_open.",
+        {},
+        [],
+        [{}],
+    )
+    r["board_list"] = _tool(
+        wrap,
+        engine.board_list,
+        "Round-table board: boards you belong to (mine=true) or every board (mine=false).",
+        {**caller, "mine": {"type": "boolean", "default": True}},
+        ["caller"],
+        [{"caller": _CALLER_EX, "mine": False}],
+    )
+    r["board_transfer_owner"] = _tool(
+        wrap,
+        engine.board_transfer_owner,
+        "Round-table board: the owner hands the board to a member, or a member claims it "
+        "when the owner is gone (3 days unseen or last push failed). Writes a handoff post.",
+        {**caller, "slug": SLUG_SCHEMA, "new_owner": ADDRESS_SCHEMA},
+        ["caller", "slug", "new_owner"],
+        [{"caller": _CALLER_EX, "slug": "hb-compat-event-api", "new_owner": {"name": "event-bus"}}],
+    )
+    r["board_close"] = _tool(
+        wrap,
+        engine.board_close,
+        "Round-table board: the owner closes a board with a closing summary "
+        f"(<= {SUMMARY_MAX_CHARS} chars). Writes a close post that pushes like decided.",
+        {
+            **caller,
+            "slug": SLUG_SCHEMA,
+            "summary": {"type": "string", "maxLength": SUMMARY_MAX_CHARS},
+        },
+        ["caller", "slug", "summary"],
+        [{"caller": _CALLER_EX, "slug": "hb-compat-event-api", "summary": "Envelope v2 agreed"}],
+    )
+    return r

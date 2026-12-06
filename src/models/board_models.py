@@ -1,0 +1,102 @@
+"""Pydantic models for the round-table board (tool inputs and outputs)."""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from .session_models import SUMMARY_MAX_CHARS
+
+BOARD_POST_KINDS = ("update", "blocked", "decided", "handoff")
+PUSHING_KINDS = frozenset({"blocked", "decided", "invite", "close"})
+
+BoardMode = Literal["now", "later"]
+RefType = Literal["commit", "pr", "path", "url"]
+
+
+class BoardCaller(BaseModel):
+    """Identity every board_* call (except digest/status) carries."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_uuid: str = Field(min_length=1)
+    session_name: str = Field(min_length=1)
+    session_ref: str | None = None
+    project_path: str | None = None
+
+
+class BoardAddress(BaseModel):
+    """A session address: a ListAgents name, plus the ref only to disambiguate."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1)
+    ref: str | None = None
+
+
+class BoardRef(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: RefType
+    value: str = Field(min_length=1)
+
+
+class PushTarget(BaseModel):
+    """One receiver the posting session must SendMessage."""
+
+    address: BoardAddress
+    member_id: int
+    line: str
+
+
+class PostResult(BaseModel):
+    seq: int | None
+    push_to: list[PushTarget] = Field(default_factory=list)
+    coalesced_count: int = 0
+    replayed: bool = False
+
+
+class OpenResult(BaseModel):
+    board_id: int
+    seq: int | None
+    push_to: list[PushTarget] = Field(default_factory=list)
+    coalesced_count: int = 0
+    skipped: list[BoardAddress] = Field(default_factory=list)
+
+
+class PostView(BaseModel):
+    seq: int
+    kind: str
+    author: str
+    summary: str
+    what_changed: str | None = None
+    needs_user: bool = False
+    refs: list[dict[str, Any]] = Field(default_factory=list)
+    created_at: str
+
+
+class ReadResult(BaseModel):
+    slug: str
+    contract: str
+    owner: str
+    posts: list[PostView]
+    more: bool = False
+
+
+def error_result(code: str, message: str, **extra: Any) -> dict[str, Any]:
+    """The inner failure shape: status "error" flips the outer envelope too."""
+    return {"status": "error", "code": code, "error": message, **extra}
+
+
+def over_length_error(field: str, value: str) -> dict[str, Any] | None:
+    """Error dict when `value` exceeds SUMMARY_MAX_CHARS (never truncate), else None."""
+    if len(value) > SUMMARY_MAX_CHARS:
+        return error_result(
+            "over_length",
+            f"{field} must be at most {SUMMARY_MAX_CHARS} characters (got {len(value)}); "
+            "shorten it",
+            field=field,
+            limit=SUMMARY_MAX_CHARS,
+        )
+    return None

@@ -11,8 +11,12 @@ Uses WAL mode for better concurrent read access.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import sqlite3
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -36,6 +40,7 @@ from .base import (
     get_session_max_age_hours,
     walk_project_ancestors,
 )
+from .board_store import SqliteBoardTx, sqlite_board_schema
 
 logger = logging.getLogger(__name__)
 
@@ -331,7 +336,7 @@ class SQLiteBackend(BaseDatabaseBackend):
         updated_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_projects_parent ON projects(parent_name);
-    """
+    """ + sqlite_board_schema()  # round-table board tables, rendered from one template
 
     # FTS5 schema must be created separately (cannot use IF NOT EXISTS with virtual tables)
     FTS_SCHEMA = """
@@ -366,6 +371,35 @@ class SQLiteBackend(BaseDatabaseBackend):
                 self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
         self._connection: aiosqlite.Connection | None = None
+        # One connection is shared by every coroutine, so board transactions
+        # (BEGIN IMMEDIATE ... COMMIT spanning awaits) must not interleave.
+        self._board_lock = asyncio.Lock()
+
+    @asynccontextmanager
+    async def board_tx(self) -> AsyncIterator[SqliteBoardTx]:
+        """One BEGIN IMMEDIATE transaction for the round-table board."""
+        if self._connection is None:
+            raise RuntimeError("Database not initialized. Call initialize() first.")
+        conn = self._connection
+        async with self._board_lock:
+            # Other coroutines share this connection and may hold an implicit
+            # transaction open across an await, so flush theirs and retry.
+            for attempt in range(3):
+                if conn.in_transaction:
+                    await conn.commit()
+                try:
+                    await conn.execute("BEGIN IMMEDIATE")
+                    break
+                except sqlite3.OperationalError as exc:
+                    if "within a transaction" not in str(exc) or attempt == 2:
+                        raise
+            try:
+                yield SqliteBoardTx(conn)
+            except BaseException:
+                await conn.rollback()
+                raise
+            else:
+                await conn.commit()
 
     async def initialize(self) -> None:
         """Initialize database connection and apply schema."""
@@ -582,17 +616,19 @@ class SQLiteBackend(BaseDatabaseBackend):
         """
         conn = self._ensure_connected()
 
-        try:
-            for session_data in sessions:
-                await self._save_session_on(conn, session_data)
-            for decision_data in decisions:
-                await self._save_decision_on(conn, decision_data)
-            for execution_data in executions:
-                await self._save_agent_execution_on(conn, execution_data)
-            await conn.commit()
-        except BaseException:
-            await conn.rollback()
-            raise
+        # Held for the whole batch so a board_tx cannot commit it half-written.
+        async with self._board_lock:
+            try:
+                for session_data in sessions:
+                    await self._save_session_on(conn, session_data)
+                for decision_data in decisions:
+                    await self._save_decision_on(conn, decision_data)
+                for execution_data in executions:
+                    await self._save_agent_execution_on(conn, execution_data)
+                await conn.commit()
+            except BaseException:
+                await conn.rollback()
+                raise
 
     async def _save_session_on(
         self, conn: aiosqlite.Connection, session_data: dict[str, Any]

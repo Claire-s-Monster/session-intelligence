@@ -1,0 +1,1292 @@
+"""Round-table board engine: cross-session boards, throttled pushes, digest.
+
+All SQL is written once with ``?`` placeholders and runs through the backend's
+``board_tx()`` (PostgreSQL: pooled connection + transaction with row locks;
+SQLite: BEGIN IMMEDIATE). The push-throttle decision and the owed-row inserts
+happen in the same transaction as the post insert.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
+from functools import wraps
+from typing import Any
+
+from pydantic import ValidationError
+
+from models.board_models import (
+    BOARD_POST_KINDS,
+    PUSHING_KINDS,
+    BoardAddress,
+    BoardCaller,
+    BoardRef,
+    OpenResult,
+    PostResult,
+    PostView,
+    PushTarget,
+    ReadResult,
+    error_result,
+    over_length_error,
+)
+from persistence.board_store import BoardTx, as_datetime, as_iso
+
+logger = logging.getLogger(__name__)
+
+PUSH_THROTTLE = timedelta(minutes=15)
+OWED_TO_DIGEST = timedelta(minutes=30)
+OWED_VISIBLE_AFTER = timedelta(minutes=10)
+OWNER_GONE_AFTER = timedelta(days=3)
+STALE_AFTER = timedelta(days=7)
+LIVE_SESSION_WINDOW = timedelta(days=3)
+
+DIGEST_MAX_LINES = 8
+DIGEST_MAX_DETAIL_LINES = DIGEST_MAX_LINES - 2  # header + "+N more" line
+DIGEST_LINE_MAX_CHARS = 160
+READ_LIMIT_MAX = 100
+LIST_LIMIT = 100
+STATUS_LIMIT = 50
+
+_MEMBER_SELECT = (
+    "SELECT m.id, m.board_id, m.session_uuid, m.role, m.invite_mode, m.invite_name, "
+    "m.invite_ref, m.invited_by_uuid, m.last_read_seq, m.last_pushed_at, "
+    "COALESCE(s.session_name, m.invite_name) AS name, "
+    "COALESCE(s.session_ref, m.invite_ref) AS ref "
+    "FROM board_members m LEFT JOIN board_sessions s ON s.session_uuid = m.session_uuid "
+)
+
+_PUSH_ROWS_SELECT = (
+    "SELECT pu.id AS push_id, pu.post_seq, pu.member_id, pu.created_at AS pushed_at, "
+    "po.kind, po.summary, b.slug, b.contract, po.board_id, "
+    "m.session_uuid AS member_uuid, m.last_read_seq, "
+    "COALESCE(s.session_name, m.invite_name) AS name, "
+    "COALESCE(s.session_ref, m.invite_ref) AS ref "
+    "FROM board_pushes pu "
+    "JOIN board_posts po ON po.seq = pu.post_seq "
+    "JOIN board_boards b ON b.id = po.board_id "
+    "JOIN board_members m ON m.id = pu.member_id "
+    "LEFT JOIN board_sessions s ON s.session_uuid = m.session_uuid "
+    "WHERE pu.state = 'owed' AND "
+)
+
+# Owner-gone evidence, shared by the claim check and the digest query.
+_OWNER_PUSH_STATE_SQL = (
+    "SELECT pu.state FROM board_pushes pu JOIN board_members om ON om.id = pu.member_id "
+    "WHERE om.board_id = {board} AND om.session_uuid = {owner} AND pu.state <> 'coalesced' "
+    "ORDER BY pu.id DESC LIMIT 1"
+)
+
+_DIGEST_SQL = (
+    "SELECT m.id AS member_id, m.role, m.invite_mode, m.last_read_seq, "
+    "b.id AS board_id, b.slug, b.status AS board_status, b.owner_uuid, "
+    "b.created_at AS board_created, "
+    "(SELECT COUNT(*) FROM board_posts p WHERE p.board_id = b.id "
+    "AND p.seq > m.last_read_seq AND p.author_uuid <> ?) AS unread, "
+    "(SELECT COUNT(*) FROM board_posts p WHERE p.board_id = b.id "
+    "AND p.seq > m.last_read_seq AND p.author_uuid <> ? "
+    "AND p.kind IN ('blocked', 'decided')) AS hot, "
+    "(SELECT MAX(p.created_at) FROM board_posts p WHERE p.board_id = b.id) AS newest, "
+    "(SELECT p.kind FROM board_posts p WHERE p.board_id = b.id "
+    "AND p.seq > m.last_read_seq AND p.author_uuid <> ? ORDER BY p.seq DESC LIMIT 1) "
+    "AS last_kind, "
+    "(SELECT p.summary FROM board_posts p WHERE p.board_id = b.id "
+    "AND p.seq > m.last_read_seq AND p.author_uuid <> ? ORDER BY p.seq DESC LIMIT 1) "
+    "AS last_summary, "
+    "(SELECT s.session_name FROM board_sessions s WHERE s.session_uuid = m.invited_by_uuid) "
+    "AS inviter, "
+    "(SELECT s.session_name FROM board_sessions s WHERE s.session_uuid = b.owner_uuid) "
+    "AS owner_name, "
+    "(SELECT s.last_seen_at FROM board_sessions s WHERE s.session_uuid = b.owner_uuid) "
+    "AS owner_seen, ("
+    + _OWNER_PUSH_STATE_SQL.format(board="b.id", owner="b.owner_uuid")
+    + ") AS owner_push_state "
+    "FROM board_members m JOIN board_boards b ON b.id = m.board_id "
+    "WHERE m.session_uuid = ? AND (b.status = 'open' OR (b.status = 'closed' "
+    "AND m.role IN ('owner', 'member') AND EXISTS (SELECT 1 FROM board_posts c "
+    "WHERE c.board_id = b.id AND c.kind = 'close' AND c.seq > m.last_read_seq "
+    "AND c.author_uuid <> ?)))"
+)
+_DIGEST_PARAMS = 6
+
+
+class BoardError(Exception):
+    """A tool-level failure that becomes {status: error, code: ...}."""
+
+    def __init__(self, code: str, message: str, **extra: Any) -> None:
+        super().__init__(message)
+        self.code = code
+        self.extra = extra
+
+    def to_result(self) -> dict[str, Any]:
+        return error_result(self.code, str(self), **self.extra)
+
+
+def _guard(
+    fn: Callable[..., Awaitable[dict[str, Any]]],
+) -> Callable[..., Awaitable[dict[str, Any]]]:
+    """Turn BoardError / validation failures into the inner error envelope."""
+
+    @wraps(fn)
+    async def wrapper(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        try:
+            return await fn(*args, **kwargs)
+        except BoardError as exc:
+            return exc.to_result()
+        except ValidationError as exc:
+            first = exc.errors()[0]
+            where = ".".join(str(p) for p in first["loc"])
+            return error_result("invalid_params", f"{where}: {first['msg']}")
+
+    return wrapper
+
+
+def _caller(raw: Any) -> BoardCaller:
+    if not isinstance(raw, dict):
+        raise BoardError("invalid_caller", "caller must be {session_uuid, session_name}")
+    try:
+        return BoardCaller.model_validate(raw)
+    except ValidationError as exc:
+        raise BoardError("invalid_caller", f"invalid caller: {exc.errors()[0]['msg']}") from exc
+
+
+def _addresses(raw: Any) -> list[BoardAddress]:
+    if not isinstance(raw, list):
+        raise BoardError("invalid_params", "invitees must be a list of {name, ref?}")
+    return [BoardAddress.model_validate(item) for item in raw]
+
+
+def _refs(raw: Any) -> list[dict[str, Any]]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise BoardError("invalid_refs", "refs must be a list of {type, value}")
+    try:
+        return [BoardRef.model_validate(item).model_dump() for item in raw]
+    except ValidationError as exc:
+        raise BoardError("invalid_refs", f"invalid refs: {exc.errors()[0]['msg']}") from exc
+
+
+def _short(uuid: str | None) -> str:
+    return (uuid or "?")[:8]
+
+
+def _clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: max(limit - 1, 0)] + "…"
+
+
+def _address(name: str | None, ref: str | None) -> BoardAddress:
+    return BoardAddress(name=name or "?", ref=ref)
+
+
+def _label(addr: BoardAddress) -> str:
+    return f"{addr.name} [{addr.ref}]" if addr.ref else addr.name
+
+
+def _fit(prefix: str, quoted: str | None, suffix: str) -> str:
+    """Join prefix + "quoted" + suffix within 160 chars by shortening the quote."""
+    if quoted is None:
+        return _clip(prefix + suffix, DIGEST_LINE_MAX_CHARS)
+    room = DIGEST_LINE_MAX_CHARS - len(prefix) - len(suffix) - 2
+    return _clip(f'{prefix}"{_clip(quoted, max(room, 0))}"{suffix}', DIGEST_LINE_MAX_CHARS)
+
+
+def _days(delta: timedelta) -> int:
+    return max(int(delta.total_seconds() // 86400), 0)
+
+
+def _plural(n: int, word: str) -> str:
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def _push_line(slug: str, contract: str, kind: str, summary: str, unread: int) -> str:
+    if kind == "invite":
+        return f"Round-table invite: {slug}, {contract}. Join with /board join {slug}"
+    line = f"[board {slug}] {kind}: {summary}"
+    return f"{line} (+{unread} unread)" if unread > 0 else line
+
+
+def _json_list(value: Any) -> list[dict[str, Any]]:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            return []
+    return value if isinstance(value, list) else []
+
+
+class BoardEngine:
+    """Implements the board_* tools over a backend exposing ``board_tx()``."""
+
+    def __init__(
+        self,
+        get_database: Callable[[], Any],
+        now: Callable[[], datetime] | None = None,
+    ) -> None:
+        self._get_database = get_database
+        # Overridable clock: tests move time instead of rewriting rows.
+        self.now: Callable[[], datetime] = now or (lambda: datetime.now(UTC))
+
+    # ----------------------------------------------------------------- plumbing
+
+    def _tx(self) -> Any:
+        database = self._get_database()
+        if database is None or not hasattr(database, "board_tx"):
+            raise RuntimeError("board tools require a database backend (none configured)")
+        return database.board_tx()
+
+    async def _touch(self, tx: BoardTx, caller: BoardCaller, now: datetime) -> None:
+        await tx.execute(
+            "INSERT INTO board_sessions "
+            "(session_uuid, session_name, session_ref, project_path, last_seen_at) "
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT (session_uuid) DO UPDATE SET "
+            "session_name = excluded.session_name, "
+            "session_ref = COALESCE(excluded.session_ref, board_sessions.session_ref), "
+            "project_path = COALESCE(excluded.project_path, board_sessions.project_path), "
+            "last_seen_at = excluded.last_seen_at",
+            caller.session_uuid,
+            caller.session_name,
+            caller.session_ref,
+            caller.project_path,
+            now,
+        )
+
+    async def _sweep(self, tx: BoardTx, now: datetime) -> None:
+        """Lazy sweep: owed pushes older than 30 min fall back to the digest."""
+        await tx.execute(
+            "UPDATE board_pushes SET state = 'digest' WHERE state = 'owed' AND created_at < ?",
+            now - OWED_TO_DIGEST,
+        )
+
+    async def _begin(self, tx: BoardTx, caller: BoardCaller, now: datetime) -> None:
+        await self._touch(tx, caller, now)
+        await self._sweep(tx, now)
+
+    async def _board(self, tx: BoardTx, slug: str, *, lock: bool = False) -> dict[str, Any]:
+        """Fetch a board; lock=True takes the PG board-row lock before any validation.
+
+        Every write path locks the board row first (then member rows), so status,
+        ownership and membership checks are made on the state the write sees.
+        """
+        sql = "SELECT * FROM board_boards WHERE slug = ?" + (tx.board_lock if lock else "")
+        row = await tx.fetchrow(sql, slug)
+        if row is None:
+            raise BoardError("unknown_board", f"no board with slug '{slug}'")
+        return row
+
+    @staticmethod
+    def _open(board: dict[str, Any]) -> None:
+        if board["status"] != "open":
+            raise BoardError("board_closed", f"board '{board['slug']}' is closed")
+
+    async def _member(
+        self, tx: BoardTx, board_id: int, uuid: str, *, lock: bool = False
+    ) -> dict[str, Any] | None:
+        sql = _MEMBER_SELECT + "WHERE m.board_id = ? AND m.session_uuid = ?"
+        return await tx.fetchrow(sql + (tx.for_update if lock else ""), board_id, uuid)
+
+    async def _active_member(self, tx: BoardTx, board: dict[str, Any], uuid: str) -> dict[str, Any]:
+        member = await self._member(tx, board["id"], uuid)
+        if member is None or member["role"] not in ("owner", "member"):
+            raise BoardError("not_member", f"not a member of board '{board['slug']}'")
+        return member
+
+    async def _name_of(self, tx: BoardTx, uuid: str | None) -> str:
+        if uuid is None:
+            return "?"
+        row = await tx.fetchrow(
+            "SELECT session_name FROM board_sessions WHERE session_uuid = ?", uuid
+        )
+        return row["session_name"] if row else _short(uuid)
+
+    async def _resolve(
+        self, tx: BoardTx, addr: BoardAddress, now: datetime
+    ) -> tuple[str | None, str | None]:
+        """Address -> (uuid, ref). Unique live match resolves, none -> (None, None)."""
+        sql = "SELECT session_uuid, session_ref FROM board_sessions WHERE session_name = ? "
+        args: list[Any] = [addr.name]
+        if addr.ref:
+            sql += "AND session_ref = ? "
+            args.append(addr.ref)
+        sql += "AND last_seen_at > ?"
+        args.append(now - LIVE_SESSION_WINDOW)
+        rows = await tx.fetch(sql, *args)
+        if len(rows) > 1:
+            raise BoardError(
+                "ambiguous_address",
+                f"{len(rows)} live sessions are named '{addr.name}'; pass ref to disambiguate",
+                name=addr.name,
+            )
+        if rows:
+            return rows[0]["session_uuid"], rows[0]["session_ref"]
+        return None, None
+
+    async def _unread_count(
+        self,
+        tx: BoardTx,
+        board_id: int,
+        after_seq: int,
+        before_seq: int | None,
+        member_uuid: str | None,
+    ) -> int:
+        sql = "SELECT COUNT(*) AS n FROM board_posts WHERE board_id = ? AND seq > ?"
+        args: list[Any] = [board_id, after_seq]
+        if before_seq is not None:
+            sql += " AND seq < ?"
+            args.append(before_seq)
+        if member_uuid is not None:
+            sql += " AND author_uuid <> ?"
+            args.append(member_uuid)
+        row = await tx.fetchrow(sql, *args)
+        return int(row["n"]) if row else 0
+
+    # --------------------------------------------------------------- push logic
+
+    async def _push_targets(
+        self, tx: BoardTx, where: str, args: tuple[Any, ...]
+    ) -> list[tuple[dict[str, Any], PushTarget]]:
+        rows = await tx.fetch(_PUSH_ROWS_SELECT + where + " ORDER BY pu.post_seq, pu.id", *args)
+        out: list[tuple[dict[str, Any], PushTarget]] = []
+        for row in rows:
+            unread = 0
+            if row["kind"] != "invite":
+                unread = await self._unread_count(
+                    tx, row["board_id"], row["last_read_seq"], row["post_seq"], row["member_uuid"]
+                )
+            line = _push_line(row["slug"], row["contract"], row["kind"], row["summary"], unread)
+            target = PushTarget(
+                address=_address(row["name"], row["ref"]), member_id=row["member_id"], line=line
+            )
+            out.append((row, target))
+        return out
+
+    async def _eligible(
+        self,
+        tx: BoardTx,
+        board: dict[str, Any],
+        kind: str,
+        author_uuid: str,
+        invite_member_ids: list[int],
+    ) -> list[dict[str, Any]]:
+        """Receivers a post of this kind may push to, row-locked on PG."""
+        if kind == "invite":
+            if not invite_member_ids:
+                return []
+            marks = ", ".join("?" for _ in invite_member_ids)
+            sql = _MEMBER_SELECT + f"WHERE m.id IN ({marks}) ORDER BY m.id"  # noqa: S608
+            return await tx.fetch(sql + tx.for_update, *invite_member_ids)
+        if kind not in PUSHING_KINDS:
+            return []
+        sql = (
+            _MEMBER_SELECT + "WHERE m.board_id = ? AND m.role IN ('owner', 'member') "
+            "AND (m.session_uuid IS NULL OR m.session_uuid <> ?) ORDER BY m.id"
+        )
+        return await tx.fetch(sql + tx.for_update, board["id"], author_uuid)
+
+    async def _insert_post(
+        self,
+        tx: BoardTx,
+        board: dict[str, Any],
+        *,
+        author_uuid: str,
+        kind: str,
+        summary: str,
+        what_changed: str | None,
+        needs_user: bool,
+        refs: list[dict[str, Any]],
+        idempotency_key: str | None,
+        now: datetime,
+        invite_member_ids: list[int] | None = None,
+    ) -> PostResult:
+        """Insert a post and apply the push transition table in the same tx.
+
+        Every post path goes through here. On PG the board row is locked first
+        (then member rows in _eligible), so posts to one board take their seq
+        and commit in the same order and a reader cursor never skips a seq.
+        """
+        if tx.board_lock:
+            await tx.fetch("SELECT id FROM board_boards WHERE id = ?" + tx.board_lock, board["id"])
+        inserted = await tx.fetch(
+            "INSERT INTO board_posts (board_id, author_uuid, kind, summary, what_changed, "
+            "needs_user, needs_user_resolved, refs, idempotency_key, created_at) "
+            f"VALUES (?, ?, ?, ?, ?, ?, ?, {tx.json_in}, ?, ?) "
+            "ON CONFLICT (board_id, author_uuid, idempotency_key) DO NOTHING RETURNING seq",
+            board["id"],
+            author_uuid,
+            kind,
+            summary,
+            what_changed,
+            needs_user,
+            False,
+            json.dumps(refs),
+            idempotency_key,
+            now,
+        )
+        if not inserted:
+            return await self._replay(tx, board, author_uuid, idempotency_key)
+        seq = int(inserted[0]["seq"])
+
+        coalesced = 0
+        cutoff = now - PUSH_THROTTLE
+        for member in await self._eligible(tx, board, kind, author_uuid, invite_member_ids or []):
+            last = as_datetime(member["last_pushed_at"])
+            if last is None or last < cutoff:
+                state = "owed"
+                await tx.execute(
+                    "UPDATE board_members SET last_pushed_at = ? WHERE id = ?", now, member["id"]
+                )
+            else:
+                state = "coalesced"
+                coalesced += 1
+            await tx.execute(
+                "INSERT INTO board_pushes (post_seq, member_id, state, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                seq,
+                member["id"],
+                state,
+                now,
+            )
+        owed = await self._push_targets(tx, "pu.post_seq = ?", (seq,))
+        return PostResult(seq=seq, push_to=[t for _, t in owed], coalesced_count=coalesced)
+
+    async def _replay(
+        self, tx: BoardTx, board: dict[str, Any], author_uuid: str, key: str | None
+    ) -> PostResult:
+        """Original result of an idempotent retry; creates no new push rows."""
+        post = await tx.fetchrow(
+            "SELECT seq FROM board_posts WHERE board_id = ? AND author_uuid = ? "
+            "AND idempotency_key = ?",
+            board["id"],
+            author_uuid,
+            key,
+        )
+        if post is None:  # pragma: no cover - conflict implies the row exists
+            raise BoardError("conflict", "post conflicted but the original was not found")
+        seq = int(post["seq"])
+        owed = await self._push_targets(tx, "pu.post_seq = ?", (seq,))
+        row = await tx.fetchrow(
+            "SELECT COUNT(*) AS n FROM board_pushes WHERE post_seq = ? AND state = 'coalesced'",
+            seq,
+        )
+        return PostResult(
+            seq=seq,
+            push_to=[t for _, t in owed],
+            coalesced_count=int(row["n"]) if row else 0,
+            replayed=True,
+        )
+
+    # -------------------------------------------------------------------- tools
+
+    @_guard
+    async def board_register(self, caller: dict[str, Any]) -> dict[str, Any]:
+        c = _caller(caller)
+        now = self.now()
+        async with self._tx() as tx:
+            await self._touch(tx, c, now)
+            sql = (
+                "SELECT m.id, m.board_id, b.slug FROM board_members m "
+                "JOIN board_boards b ON b.id = m.board_id "
+                "WHERE m.session_uuid IS NULL AND m.invite_name = ? "
+            )
+            args: list[Any] = [c.session_name]
+            if c.session_ref:
+                sql += "AND (m.invite_ref IS NULL OR m.invite_ref = ?)"
+                args.append(c.session_ref)
+            else:
+                sql += "AND m.invite_ref IS NULL"
+            resolved: list[str] = []
+            # Row-locked on PG so two matching sessions cannot both claim one invite.
+            for row in await tx.fetch(sql + tx.for_update, *args):
+                existing = await self._member(tx, row["board_id"], c.session_uuid)
+                if existing is not None:
+                    await tx.execute("DELETE FROM board_members WHERE id = ?", row["id"])
+                else:
+                    await tx.execute(
+                        "UPDATE board_members SET session_uuid = ? "
+                        "WHERE id = ? AND session_uuid IS NULL",
+                        c.session_uuid,
+                        row["id"],
+                    )
+                resolved.append(row["slug"])
+        return {"status": "success", "session_uuid": c.session_uuid, "resolved": resolved}
+
+    @_guard
+    async def board_open(
+        self,
+        caller: dict[str, Any],
+        slug: str,
+        title: str,
+        contract: str,
+        invitees: list[dict[str, Any]] | None = None,
+        mode: str = "now",
+    ) -> dict[str, Any]:
+        c = _caller(caller)
+        if not slug.strip() or not title.strip():
+            raise BoardError("invalid_params", "slug and title are required")
+        if (err := over_length_error("contract", contract)) is not None:
+            return err
+        if not contract.strip():
+            raise BoardError("invalid_params", "contract is required")
+        if mode not in ("now", "later"):
+            raise BoardError("invalid_params", "mode must be 'now' or 'later'")
+        addrs = _addresses(invitees or [])
+        now = self.now()
+        async with self._tx() as tx:
+            await self._begin(tx, c, now)
+            if await tx.fetchrow("SELECT id FROM board_boards WHERE slug = ?", slug):
+                raise BoardError("slug_taken", f"a board with slug '{slug}' already exists")
+            created = await tx.fetch(
+                "INSERT INTO board_boards (slug, title, contract, owner_uuid, status, "
+                "created_by_uuid, created_at) VALUES (?, ?, ?, ?, 'open', ?, ?) "
+                "ON CONFLICT (slug) DO NOTHING RETURNING id",
+                slug,
+                title,
+                contract.strip(),
+                c.session_uuid,
+                c.session_uuid,
+                now,
+            )
+            if not created:  # lost a concurrent open on the same slug
+                raise BoardError("slug_taken", f"a board with slug '{slug}' already exists")
+            board_id = int(created[0]["id"])
+            await tx.execute(
+                "INSERT INTO board_members (board_id, session_uuid, role, joined_at, "
+                "last_read_seq) VALUES (?, ?, 'owner', ?, 0)",
+                board_id,
+                c.session_uuid,
+                now,
+            )
+            board = await self._board(tx, slug)
+            post, skipped = await self._invite(tx, board, c, addrs, mode, now)
+        return OpenResult(
+            board_id=board_id,
+            seq=post.seq if post else None,
+            push_to=post.push_to if post else [],
+            coalesced_count=post.coalesced_count if post else 0,
+            skipped=skipped,
+        ).model_dump() | {"status": "success"}
+
+    async def _invite(
+        self,
+        tx: BoardTx,
+        board: dict[str, Any],
+        caller: BoardCaller,
+        addrs: list[BoardAddress],
+        mode: str,
+        now: datetime,
+    ) -> tuple[PostResult | None, list[BoardAddress]]:
+        """Create `invited` rows and ONE invite post (shared by open and invite)."""
+        created_ids: list[int] = []
+        invited: list[BoardAddress] = []
+        skipped: list[BoardAddress] = []
+        for addr in addrs:
+            uuid, ref = await self._resolve(tx, addr, now)
+            if uuid == caller.session_uuid:
+                skipped.append(addr)
+                continue
+            if uuid is not None:
+                dup = await self._member(tx, board["id"], uuid)
+            else:
+                dup = await tx.fetchrow(
+                    "SELECT id FROM board_members WHERE board_id = ? AND session_uuid IS NULL "
+                    "AND invite_name = ? AND COALESCE(invite_ref, '') = ?",
+                    board["id"],
+                    addr.name,
+                    addr.ref or "",
+                )
+            if dup is not None:
+                skipped.append(addr)
+                continue
+            row = await tx.fetch(
+                "INSERT INTO board_members (board_id, session_uuid, invite_name, invite_ref, "
+                "role, invite_mode, invited_by_uuid, last_read_seq) "
+                "VALUES (?, ?, ?, ?, 'invited', ?, ?, 0) RETURNING id",
+                board["id"],
+                uuid,
+                addr.name,
+                addr.ref or ref,
+                mode,
+                caller.session_uuid,
+            )
+            created_ids.append(int(row[0]["id"]))
+            invited.append(addr)
+        if not invited:
+            return None, skipped
+        names = [_label(a) for a in invited]
+        summary = "Invited: " + ", ".join(names)
+        if len(summary) > 100:
+            summary = _clip("Invited: " + ", ".join(names[:2]), 88) + f" +{len(names) - 2} more"
+            summary = _clip(summary, 100)
+        post = await self._insert_post(
+            tx,
+            board,
+            author_uuid=caller.session_uuid,
+            kind="invite",
+            summary=summary,
+            what_changed=f"mode={mode}; invited: " + ", ".join(names),
+            needs_user=False,
+            refs=[],
+            idempotency_key=None,
+            now=now,
+            invite_member_ids=created_ids if mode == "now" else [],
+        )
+        return post, skipped
+
+    @_guard
+    async def board_invite(
+        self,
+        caller: dict[str, Any],
+        slug: str,
+        invitees: list[dict[str, Any]],
+        mode: str = "now",
+    ) -> dict[str, Any]:
+        c = _caller(caller)
+        if mode not in ("now", "later"):
+            raise BoardError("invalid_params", "mode must be 'now' or 'later'")
+        addrs = _addresses(invitees)
+        now = self.now()
+        async with self._tx() as tx:
+            await self._begin(tx, c, now)
+            board = await self._board(tx, slug, lock=True)
+            self._open(board)
+            await self._active_member(tx, board, c.session_uuid)
+            post, skipped = await self._invite(tx, board, c, addrs, mode, now)
+        return OpenResult(
+            board_id=board["id"],
+            seq=post.seq if post else None,
+            push_to=post.push_to if post else [],
+            coalesced_count=post.coalesced_count if post else 0,
+            skipped=skipped,
+        ).model_dump() | {"status": "success"}
+
+    @_guard
+    async def board_join(self, caller: dict[str, Any], slug: str) -> dict[str, Any]:
+        c = _caller(caller)
+        now = self.now()
+        async with self._tx() as tx:
+            await self._begin(tx, c, now)
+            board = await self._board(tx, slug, lock=True)
+            self._open(board)
+            member = await self._member(tx, board["id"], c.session_uuid)
+            if member is not None and member["role"] == "invited":
+                await tx.execute(
+                    "UPDATE board_members SET role = 'member', joined_at = ? WHERE id = ?",
+                    now,
+                    member["id"],
+                )
+            elif member is None:
+                member = await self._claim_unresolved_invite(tx, board, c, now)
+                if member is None:
+                    created = await tx.fetch(
+                        "INSERT INTO board_members (board_id, session_uuid, role, joined_at, "
+                        "last_read_seq) VALUES (?, ?, 'member', ?, 0) RETURNING id",
+                        board["id"],
+                        c.session_uuid,
+                        now,
+                    )
+                    member = {"id": int(created[0]["id"]), "last_read_seq": 0}
+            result = await self._read(tx, board, member["id"], 20)
+        return result | {"status": "success"}
+
+    async def _claim_unresolved_invite(
+        self, tx: BoardTx, board: dict[str, Any], caller: BoardCaller, now: datetime
+    ) -> dict[str, Any] | None:
+        sql = (
+            "SELECT id, last_read_seq FROM board_members WHERE board_id = ? "
+            "AND session_uuid IS NULL AND invite_name = ? "
+        )
+        args: list[Any] = [board["id"], caller.session_name]
+        if caller.session_ref:
+            sql += "AND (invite_ref IS NULL OR invite_ref = ?)"
+            args.append(caller.session_ref)
+        else:
+            sql += "AND invite_ref IS NULL"
+        row = await tx.fetchrow(sql + tx.board_lock, *args)
+        if row is None:
+            return None
+        await tx.execute(
+            "UPDATE board_members SET session_uuid = ?, role = 'member', joined_at = ? "
+            "WHERE id = ? AND session_uuid IS NULL",
+            caller.session_uuid,
+            now,
+            row["id"],
+        )
+        return row
+
+    async def _read(
+        self, tx: BoardTx, board: dict[str, Any], member_id: int, limit: int
+    ) -> dict[str, Any]:
+        member = await tx.fetchrow(
+            "SELECT last_read_seq FROM board_members WHERE id = ?", member_id
+        )
+        cursor = int(member["last_read_seq"]) if member else 0
+        limit = max(1, min(int(limit), READ_LIMIT_MAX))
+        rows = await tx.fetch(
+            "SELECT p.seq, p.kind, p.summary, p.what_changed, p.needs_user, p.refs, "
+            "p.created_at, COALESCE(s.session_name, SUBSTR(p.author_uuid, 1, 8)) AS author "
+            "FROM board_posts p LEFT JOIN board_sessions s ON s.session_uuid = p.author_uuid "
+            "WHERE p.board_id = ? AND p.seq > ? ORDER BY p.seq LIMIT ?",
+            board["id"],
+            cursor,
+            limit + 1,
+        )
+        more = len(rows) > limit
+        rows = rows[:limit]
+        if rows:
+            await tx.execute(
+                "UPDATE board_members SET last_read_seq = ? WHERE id = ? AND last_read_seq < ?",
+                rows[-1]["seq"],
+                member_id,
+                rows[-1]["seq"],
+            )
+        posts = [
+            PostView(
+                seq=r["seq"],
+                kind=r["kind"],
+                author=r["author"],
+                summary=r["summary"],
+                what_changed=r["what_changed"],
+                needs_user=bool(r["needs_user"]),
+                refs=_json_list(r["refs"]),
+                created_at=as_iso(r["created_at"]) or "",
+            )
+            for r in rows
+        ]
+        owner = await self._name_of(tx, board["owner_uuid"])
+        return ReadResult(
+            slug=board["slug"], contract=board["contract"], owner=owner, posts=posts, more=more
+        ).model_dump()
+
+    @_guard
+    async def board_read(
+        self, caller: dict[str, Any], slug: str, limit: int = 20
+    ) -> dict[str, Any]:
+        c = _caller(caller)
+        now = self.now()
+        async with self._tx() as tx:
+            await self._begin(tx, c, now)
+            board = await self._board(tx, slug)
+            member = await self._active_member(tx, board, c.session_uuid)
+            result = await self._read(tx, board, member["id"], limit)
+        return result | {"status": "success"}
+
+    @_guard
+    async def board_leave(self, caller: dict[str, Any], slug: str) -> dict[str, Any]:
+        c = _caller(caller)
+        now = self.now()
+        async with self._tx() as tx:
+            await self._begin(tx, c, now)
+            board = await self._board(tx, slug, lock=True)
+            member = await self._member(tx, board["id"], c.session_uuid)
+            if member is None:
+                raise BoardError("not_member", f"not a member of board '{slug}'")
+            if board["owner_uuid"] == c.session_uuid:
+                raise BoardError(
+                    "owner_must_transfer",
+                    "the owner cannot leave; run board_transfer_owner first",
+                )
+            await tx.execute("DELETE FROM board_members WHERE id = ?", member["id"])
+        return {"status": "success", "left": slug}
+
+    @_guard
+    async def board_post(
+        self,
+        caller: dict[str, Any],
+        slug: str,
+        kind: str,
+        summary: str,
+        what_changed: str | None = None,
+        needs_user: bool = False,
+        refs: list[dict[str, Any]] | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        c = _caller(caller)
+        if kind not in BOARD_POST_KINDS:
+            raise BoardError(
+                "invalid_kind",
+                f"kind must be one of {list(BOARD_POST_KINDS)} "
+                "(invites and closes have their own tools)",
+            )
+        summary = summary.strip()
+        if not summary:
+            raise BoardError("invalid_params", "summary is required")
+        if (err := over_length_error("summary", summary)) is not None:
+            return err
+        ref_list = _refs(refs)
+        now = self.now()
+        async with self._tx() as tx:
+            await self._begin(tx, c, now)
+            board = await self._board(tx, slug, lock=True)
+            await self._active_member(tx, board, c.session_uuid)
+            self._open(board)
+            if kind == "decided" and board["owner_uuid"] != c.session_uuid:
+                raise BoardError("not_owner", "only the board owner may post 'decided'")
+            result = await self._insert_post(
+                tx,
+                board,
+                author_uuid=c.session_uuid,
+                kind=kind,
+                summary=summary,
+                what_changed=what_changed,
+                needs_user=bool(needs_user),
+                refs=ref_list,
+                idempotency_key=idempotency_key,
+                now=now,
+            )
+        return result.model_dump() | {"status": "success"}
+
+    @_guard
+    async def board_mark_pushed(
+        self,
+        caller: dict[str, Any],
+        seq: int,
+        sent: list[int] | None = None,
+        failed: list[int] | None = None,
+    ) -> dict[str, Any]:
+        c = _caller(caller)
+        sent_ids = [int(i) for i in (sent or [])]
+        failed_ids = [int(i) for i in (failed or [])]
+        now = self.now()
+        async with self._tx() as tx:
+            await self._begin(tx, c, now)
+            post = await tx.fetchrow("SELECT author_uuid FROM board_posts WHERE seq = ?", seq)
+            if post is None:
+                raise BoardError("unknown_post", f"no post with seq {seq}")
+            if post["author_uuid"] != c.session_uuid:
+                raise BoardError("not_author", "only the post's author may mark pushes")
+            n_sent = n_failed = 0
+            if sent_ids:
+                marks = ", ".join("?" for _ in sent_ids)
+                n_sent = await tx.execute(
+                    "UPDATE board_pushes SET state = 'sent', sent_at = ? "  # noqa: S608
+                    f"WHERE post_seq = ? AND state = 'owed' AND member_id IN ({marks})",
+                    now,
+                    seq,
+                    *sent_ids,
+                )
+            if failed_ids:
+                marks = ", ".join("?" for _ in failed_ids)
+                n_failed = await tx.execute(
+                    "UPDATE board_pushes SET state = 'failed' "  # noqa: S608
+                    f"WHERE post_seq = ? AND state = 'owed' AND member_id IN ({marks})",
+                    seq,
+                    *failed_ids,
+                )
+        return {"status": "success", "seq": seq, "sent": n_sent, "failed": n_failed}
+
+    @_guard
+    async def board_owed(self, caller: dict[str, Any]) -> dict[str, Any]:
+        c = _caller(caller)
+        now = self.now()
+        async with self._tx() as tx:
+            await self._begin(tx, c, now)
+            targets = await self._push_targets(
+                tx,
+                "po.author_uuid = ? AND pu.created_at < ?",
+                (c.session_uuid, now - OWED_VISIBLE_AFTER),
+            )
+        owed = [
+            {
+                "seq": row["post_seq"],
+                "slug": row["slug"],
+                "member_id": target.member_id,
+                "address": target.address.model_dump(),
+                "line": target.line,
+            }
+            for row, target in targets
+        ]
+        return {"status": "success", "owed": owed}
+
+    @_guard
+    async def board_resolve_needs_user(self, caller: dict[str, Any], seq: int) -> dict[str, Any]:
+        c = _caller(caller)
+        now = self.now()
+        async with self._tx() as tx:
+            await self._begin(tx, c, now)
+            post = await tx.fetchrow(
+                "SELECT p.seq, p.author_uuid, p.needs_user, b.owner_uuid "
+                "FROM board_posts p JOIN board_boards b ON b.id = p.board_id WHERE p.seq = ?",
+                seq,
+            )
+            if post is None:
+                raise BoardError("unknown_post", f"no post with seq {seq}")
+            if c.session_uuid not in (post["owner_uuid"], post["author_uuid"]):
+                raise BoardError("not_owner", "only the board owner or the post's author")
+            if not post["needs_user"]:
+                raise BoardError("not_needs_user", f"post {seq} does not need the user")
+            await tx.execute(
+                "UPDATE board_posts SET needs_user_resolved = ? WHERE seq = ?", True, seq
+            )
+        return {"status": "success", "seq": seq, "resolved": True}
+
+    @_guard
+    async def board_list(self, caller: dict[str, Any], mine: bool = True) -> dict[str, Any]:
+        c = _caller(caller)
+        now = self.now()
+        async with self._tx() as tx:
+            await self._begin(tx, c, now)
+            rows = await tx.fetch(
+                "SELECT b.slug, b.title, b.contract, b.status, b.owner_uuid, "
+                "m.role AS my_role, "
+                "(SELECT s.session_name FROM board_sessions s WHERE s.session_uuid = b.owner_uuid) "
+                "AS owner_name, "
+                "(SELECT COUNT(*) FROM board_posts p WHERE p.board_id = b.id "
+                "AND p.seq > COALESCE(m.last_read_seq, 0) AND p.author_uuid <> ?) AS unread, "
+                "(SELECT MAX(p.created_at) FROM board_posts p WHERE p.board_id = b.id) "
+                "AS last_post_at "
+                "FROM board_boards b LEFT JOIN board_members m "
+                "ON m.board_id = b.id AND m.session_uuid = ? "
+                + ("WHERE m.id IS NOT NULL " if mine else "")
+                + "ORDER BY b.id DESC LIMIT ?",
+                c.session_uuid,
+                c.session_uuid,
+                LIST_LIMIT,
+            )
+        boards = [
+            {
+                "slug": r["slug"],
+                "title": r["title"],
+                "contract": r["contract"],
+                "status": r["status"],
+                "owner": r["owner_name"] or _short(r["owner_uuid"]),
+                "my_role": r["my_role"],
+                "unread": int(r["unread"]) if r["my_role"] in ("owner", "member") else 0,
+                "last_post_at": as_iso(r["last_post_at"]),
+            }
+            for r in rows
+        ]
+        return {"status": "success", "boards": boards}
+
+    async def _owner_gone(
+        self, tx: BoardTx, board: dict[str, Any], now: datetime
+    ) -> tuple[bool, str]:
+        """Same two-part test as the digest: stale last_seen_at or a failed last push."""
+        seen = await tx.fetchrow(
+            "SELECT last_seen_at FROM board_sessions WHERE session_uuid = ?",
+            board["owner_uuid"],
+        )
+        seen_at = as_datetime(seen["last_seen_at"]) if seen else None
+        if seen_at is not None and now - seen_at > OWNER_GONE_AFTER:
+            return True, f"{_days(now - seen_at)}d"
+        state = await tx.fetchrow(
+            _OWNER_PUSH_STATE_SQL.format(board="?", owner="?"),
+            board["id"],
+            board["owner_uuid"],
+        )
+        if state is not None and state["state"] == "failed":
+            return True, "push failed"
+        return False, ""
+
+    @_guard
+    async def board_transfer_owner(
+        self, caller: dict[str, Any], slug: str, new_owner: dict[str, Any]
+    ) -> dict[str, Any]:
+        c = _caller(caller)
+        target = BoardAddress.model_validate(new_owner)
+        now = self.now()
+        async with self._tx() as tx:
+            await self._begin(tx, c, now)
+            board = await self._board(tx, slug, lock=True)
+            self._open(board)
+            await self._active_member(tx, board, c.session_uuid)
+            is_self = target.name == c.session_name and target.ref in (None, c.session_ref)
+            if is_self:
+                new_uuid: str | None = c.session_uuid
+            else:
+                new_uuid, _ = await self._resolve(tx, target, now)
+            if new_uuid is None:
+                raise BoardError("unknown_address", f"no live session matches '{_label(target)}'")
+            if new_uuid == board["owner_uuid"]:
+                raise BoardError("already_owner", "that session already owns the board")
+            new_member = await self._member(tx, board["id"], new_uuid)
+            if new_member is None or new_member["role"] not in ("owner", "member"):
+                raise BoardError("not_member", "the new owner must be a member of the board")
+            if board["owner_uuid"] != c.session_uuid:
+                if new_uuid != c.session_uuid:
+                    raise BoardError("not_owner", "only the owner can hand the board to others")
+                gone, why = await self._owner_gone(tx, board, now)
+                if not gone:
+                    raise BoardError("not_owner", "the owner is still active; ask them to transfer")
+            old_name = await self._name_of(tx, board["owner_uuid"])
+            new_name = await self._name_of(tx, new_uuid)
+            await tx.execute(
+                "UPDATE board_members SET role = 'member' WHERE board_id = ? AND session_uuid = ?",
+                board["id"],
+                board["owner_uuid"],
+            )
+            await tx.execute(
+                "UPDATE board_members SET role = 'owner' WHERE id = ?", new_member["id"]
+            )
+            await tx.execute(
+                "UPDATE board_boards SET owner_uuid = ? WHERE id = ?", new_uuid, board["id"]
+            )
+            post = await self._insert_post(
+                tx,
+                board,
+                author_uuid=c.session_uuid,
+                kind="handoff",
+                summary=_clip(f"Owner: {old_name} -> {new_name}", 100),
+                what_changed=None,
+                needs_user=False,
+                refs=[],
+                idempotency_key=None,
+                now=now,
+            )
+        return {"status": "success", "owner": new_name, "seq": post.seq}
+
+    @_guard
+    async def board_close(self, caller: dict[str, Any], slug: str, summary: str) -> dict[str, Any]:
+        c = _caller(caller)
+        summary = summary.strip()
+        if not summary:
+            raise BoardError("invalid_params", "a closing summary is required")
+        if (err := over_length_error("summary", summary)) is not None:
+            return err
+        now = self.now()
+        async with self._tx() as tx:
+            await self._begin(tx, c, now)
+            board = await self._board(tx, slug, lock=True)
+            self._open(board)
+            await self._active_member(tx, board, c.session_uuid)
+            if board["owner_uuid"] != c.session_uuid:
+                raise BoardError("not_owner", "only the board owner may close it")
+            post = await self._insert_post(
+                tx,
+                board,
+                author_uuid=c.session_uuid,
+                kind="close",
+                summary=summary,
+                what_changed=None,
+                needs_user=False,
+                refs=[],
+                idempotency_key=None,
+                now=now,
+            )
+            await tx.execute(
+                "UPDATE board_boards SET status = 'closed', closed_at = ?, close_reason = ? "
+                "WHERE id = ?",
+                now,
+                summary,
+                board["id"],
+            )
+        return post.model_dump() | {"status": "success"}
+
+    @_guard
+    async def board_status(self) -> dict[str, Any]:
+        """User view: open boards, members with unread counts, blockers, needs_user."""
+        now = self.now()
+        async with self._tx() as tx:
+            await self._sweep(tx, now)
+            boards = await tx.fetch(
+                "SELECT b.id, b.slug, b.title, b.contract, "
+                "(SELECT s.session_name FROM board_sessions s WHERE s.session_uuid = b.owner_uuid) "
+                "AS owner_name, b.owner_uuid FROM board_boards b WHERE b.status = 'open' "
+                "ORDER BY b.id LIMIT ?",
+                STATUS_LIMIT,
+            )
+            members = await tx.fetch(
+                "SELECT m.board_id, m.role, COALESCE(s.session_name, m.invite_name) AS name, "
+                "s.project_path AS project_path, "
+                "(SELECT COUNT(*) FROM board_posts p WHERE p.board_id = m.board_id "
+                "AND p.seq > m.last_read_seq "
+                "AND (m.session_uuid IS NULL OR p.author_uuid <> m.session_uuid)) AS unread "
+                "FROM board_members m JOIN board_boards b ON b.id = m.board_id "
+                "LEFT JOIN board_sessions s ON s.session_uuid = m.session_uuid "
+                "WHERE b.status = 'open' ORDER BY m.id"
+            )
+            post_cols = (
+                "SELECT p.seq, b.slug, p.summary, "
+                "COALESCE(s.session_name, SUBSTR(p.author_uuid, 1, 8)) AS author, p.created_at "
+                "FROM board_posts p JOIN board_boards b ON b.id = p.board_id "
+                "LEFT JOIN board_sessions s ON s.session_uuid = p.author_uuid "
+                "WHERE b.status = 'open' AND "
+            )
+            blocked = await tx.fetch(
+                post_cols + "p.kind = 'blocked' AND p.seq > COALESCE((SELECT MAX(d.seq) "
+                "FROM board_posts d WHERE d.board_id = p.board_id AND d.kind = 'decided'), 0) "
+                "ORDER BY p.seq LIMIT ?",
+                STATUS_LIMIT,
+            )
+            needs = await tx.fetch(
+                post_cols + "p.needs_user = ? AND p.needs_user_resolved = ? ORDER BY p.seq LIMIT ?",
+                True,
+                False,
+                STATUS_LIMIT,
+            )
+            total = await tx.fetchrow(
+                "SELECT COUNT(*) AS n FROM board_posts p JOIN board_boards b ON b.id = p.board_id "
+                "WHERE b.status = 'open' AND p.needs_user = ? AND p.needs_user_resolved = ?",
+                True,
+                False,
+            )
+
+        def post_view(r: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "seq": r["seq"],
+                "slug": r["slug"],
+                "summary": r["summary"],
+                "author": r["author"],
+                "created_at": as_iso(r["created_at"]),
+            }
+
+        by_board: dict[int, list[dict[str, Any]]] = {}
+        for m in members:
+            by_board.setdefault(m["board_id"], []).append(
+                {
+                    "name": m["name"],
+                    "role": m["role"],
+                    "project_path": m["project_path"],
+                    "unread": int(m["unread"]) if m["role"] in ("owner", "member") else 0,
+                }
+            )
+        return {
+            "status": "success",
+            "boards": [
+                {
+                    "slug": b["slug"],
+                    "title": b["title"],
+                    "contract": b["contract"],
+                    "owner": b["owner_name"] or _short(b["owner_uuid"]),
+                    "members": by_board.get(b["id"], []),
+                }
+                for b in boards
+            ],
+            "blocked": [post_view(r) for r in blocked],
+            "needs_user": [post_view(r) for r in needs],
+            "needs_user_open": int(total["n"]) if total else 0,
+        }
+
+    # ------------------------------------------------------------------- digest
+
+    @_guard
+    async def board_digest(self, session_uuid: str) -> dict[str, Any]:
+        """Plain-text digest for one session ('' when there is nothing to say).
+
+        Runs on every prompt: no cursor is advanced, and the empty path is a
+        heartbeat UPDATE, the lazy sweep and two indexed SELECTs.
+        """
+        if not isinstance(session_uuid, str) or not session_uuid:
+            raise BoardError("invalid_params", "session_uuid is required")
+        now = self.now()
+        async with self._tx() as tx:
+            known = await tx.execute(
+                "UPDATE board_sessions SET last_seen_at = ? WHERE session_uuid = ?",
+                now,
+                session_uuid,
+            )
+            await self._sweep(tx, now)
+            if not known:
+                pending = await tx.fetchrow(
+                    "SELECT 1 AS x FROM board_members WHERE session_uuid IS NULL LIMIT 1"
+                )
+                if pending is None:
+                    return {"status": "success", "digest": ""}
+                text = f"[round-table] invite pending, run /board register (session {session_uuid})"
+                return {"status": "success", "digest": text}
+            rows = await tx.fetch(_DIGEST_SQL, *([session_uuid] * _DIGEST_PARAMS))
+            owed = await tx.fetch(
+                _PUSH_ROWS_SELECT + "po.author_uuid = ? AND pu.created_at < ? "
+                "ORDER BY pu.post_seq, pu.id",
+                session_uuid,
+                now - OWED_VISIBLE_AFTER,
+            )
+        return {"status": "success", "digest": self._format_digest(rows, owed, now)}
+
+    @staticmethod
+    def _format_digest(
+        rows: list[dict[str, Any]], owed: list[dict[str, Any]], now: datetime
+    ) -> str:
+        owed_lines: list[str] = []
+        by_post: dict[int, list[str]] = {}
+        for r in owed:
+            by_post.setdefault(r["post_seq"], []).append(r["name"] or "?")
+        for seq, names in by_post.items():
+            prefix = f"- you owe pushes for post {seq}: "
+            suffix = f" -> /board pushed {seq}"
+            owed_lines.append(
+                prefix
+                + _clip(", ".join(names), DIGEST_LINE_MAX_CHARS - len(prefix) - len(suffix))
+                + suffix
+            )
+
+        invite_lines: list[str] = []
+        unread_rows: list[dict[str, Any]] = []
+        gone_lines: list[str] = []
+        stale_lines: list[str] = []
+        boards_seen: set[str] = set()
+        for r in rows:
+            if r["role"] == "invited":
+                inviter = r["inviter"] or "someone"
+                invite_lines.append(
+                    _clip(
+                        f"- invite: {r['slug']} from {inviter} ({r['invite_mode']}) "
+                        f"-> /board join {r['slug']}",
+                        DIGEST_LINE_MAX_CHARS,
+                    )
+                )
+                continue
+            if int(r["unread"]) > 0:
+                unread_rows.append(r)
+                boards_seen.add(r["slug"])
+            if r.get("board_status", "open") != "open":
+                continue  # closed board: only its unread close post is surfaced
+            if r["role"] == "member":
+                seen = as_datetime(r["owner_seen"])
+                owner = r["owner_name"] or _short(r["owner_uuid"])
+                why = ""
+                if seen is not None and now - seen > OWNER_GONE_AFTER:
+                    why = f"{_days(now - seen)}d"
+                elif r["owner_push_state"] == "failed":
+                    why = "push failed"
+                if why:
+                    gone_lines.append(
+                        _clip(
+                            f"- {r['slug']}: owner gone ({owner}, {why}) "
+                            f"-> /board claim {r['slug']}",
+                            DIGEST_LINE_MAX_CHARS,
+                        )
+                    )
+                    boards_seen.add(r["slug"])
+            if r["role"] == "owner":
+                newest = as_datetime(r["newest"]) or as_datetime(r["board_created"])
+                if newest is not None and now - newest > STALE_AFTER:
+                    stale_lines.append(
+                        _clip(
+                            f"- {r['slug']}: stale {_days(now - newest)}d (you own it) "
+                            "-> post or /board close",
+                            DIGEST_LINE_MAX_CHARS,
+                        )
+                    )
+                    boards_seen.add(r["slug"])
+
+        unread_rows.sort(key=lambda r: (-int(r["hot"] > 0), -int(r["unread"]), r["slug"]))
+        unread_lines = [
+            _fit(
+                f"- {r['slug']}: {r['unread']} unread, last {r['last_kind']} ",
+                r["last_summary"],
+                f" -> /board read {r['slug']}",
+            )
+            for r in unread_rows
+        ]
+
+        details = owed_lines + invite_lines + unread_lines + gone_lines + stale_lines
+        if not details:
+            return ""
+        parts = []
+        if boards_seen:
+            parts.append(_plural(len(boards_seen), "board"))
+        if invite_lines:
+            parts.append(_plural(len(invite_lines), "invite"))
+        if owed_lines:
+            parts.append(_plural(len(owed_lines), "push") + " owed")
+        lines = ["[round-table] " + ", ".join(parts)]
+        lines += details[:DIGEST_MAX_DETAIL_LINES]
+        extra = len(details) - DIGEST_MAX_DETAIL_LINES
+        if extra > 0:
+            lines.append(f"+{extra} more -> /board list")
+        return "\n".join(lines)
+
+
+__all__ = ["BoardEngine", "BoardError"]

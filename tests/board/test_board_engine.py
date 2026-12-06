@@ -647,6 +647,15 @@ async def test_close_rules(board, db):
 # ------------------------------------------------------------------ user view
 
 
+async def test_status_members_include_project_path(board):
+    owner = make_caller("owner") | {"project_path": "/work/owner-tree"}
+    await open_board(board, owner, invitees=[{"name": "ghost"}], mode="later")
+    entry = (await board.board_status())["boards"][0]
+    paths = {m["name"]: m["project_path"] for m in entry["members"]}
+    assert paths == {"owner": "/work/owner-tree", "ghost": None}
+    assert {"name", "role", "unread", "project_path"} <= set(entry["members"][0])
+
+
 async def test_needs_user_resolution_and_status(board):
     owner, (m0, m1) = await team(board)
     flagged = await post(board, m0, kind="update", summary="need a call", needs_user=True)

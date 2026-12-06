@@ -234,8 +234,8 @@ def build_board_registry(
     r["board_status"] = _tool(
         wrap,
         engine.board_status,
-        "Round-table board user view: open boards, members with unread counts, open blocked "
-        "posts, unresolved needs_user posts and needs_user_open.",
+        "Round-table board user view: open boards, members (name, role, project_path, unread), "
+        "open blocked posts, unresolved needs_user posts and needs_user_open.",
         {},
         [],
         [{}],

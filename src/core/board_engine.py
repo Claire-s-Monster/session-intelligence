@@ -1071,6 +1071,7 @@ class BoardEngine:
             )
             members = await tx.fetch(
                 "SELECT m.board_id, m.role, COALESCE(s.session_name, m.invite_name) AS name, "
+                "s.project_path AS project_path, "
                 "(SELECT COUNT(*) FROM board_posts p WHERE p.board_id = m.board_id "
                 "AND p.seq > m.last_read_seq "
                 "AND (m.session_uuid IS NULL OR p.author_uuid <> m.session_uuid)) AS unread "
@@ -1119,6 +1120,7 @@ class BoardEngine:
                 {
                     "name": m["name"],
                     "role": m["role"],
+                    "project_path": m["project_path"],
                     "unread": int(m["unread"]) if m["role"] in ("owner", "member") else 0,
                 }
             )

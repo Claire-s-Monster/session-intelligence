@@ -1103,6 +1103,46 @@ curl -X POST http://127.0.0.1:4002/tools/agent_query_learnings \\
     def _add_tools_endpoints(self, app: FastAPI) -> None:
         """Add REST API endpoints for tool-like queries."""
 
+        async def _dispatch_board_tool(
+            request: Request, tool_name: str, params: dict[str, Any]
+        ) -> JSONResponse:
+            """Run a board tool through the registry and return its dict unwrapped."""
+            import inspect
+
+            tool_func = request.app.state.lean_interface.tool_registry[tool_name]["implementation"]
+            result = tool_func(**params)
+            if inspect.isawaitable(result):
+                result = await result
+            return JSONResponse(status_code=200, content=jsonable_encoder(result))
+
+        async def _optional_json_body(request: Request) -> dict[str, Any]:
+            raw = await request.body()
+            if not raw.strip():
+                return {}
+            body = json.loads(raw)
+            return body if isinstance(body, dict) else {}
+
+        @app.post("/tools/board_digest")
+        async def board_digest(request: Request) -> JSONResponse:
+            """Plain-text board digest for a session (cheap REST access for hooks)."""
+            try:
+                body = await _optional_json_body(request)
+            except ValueError:
+                body = {}
+            session_uuid = body.get("session_uuid")
+            if not session_uuid or not isinstance(session_uuid, str):
+                return JSONResponse(
+                    status_code=400, content={"status": "error", "error": "invalid_params"}
+                )
+            return await _dispatch_board_tool(
+                request, "board_digest", {"session_uuid": session_uuid}
+            )
+
+        @app.post("/tools/board_status")
+        async def board_status(request: Request) -> JSONResponse:
+            """Board status summary (cheap REST access for hooks)."""
+            return await _dispatch_board_tool(request, "board_status", {})
+
         @app.post("/tools/agent_query_learnings")
         async def agent_query_learnings(request: Request) -> JSONResponse:
             """Query learnings for a specific agent with text search and filtering."""

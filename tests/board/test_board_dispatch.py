@@ -267,6 +267,58 @@ async def test_inner_errors_surface_as_error_envelopes_with_code(call):
     assert leave["result"]["code"] == "owner_must_transfer"
 
 
+@pytest.fixture
+async def rest(stack):
+    _lean, app = stack
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        yield client
+
+
+async def test_rest_board_digest_empty_and_non_empty(rest, stack):
+    owner = make_caller("owner")
+    peer = make_caller("peer")
+    slug = f"rest-{uuid.uuid4().hex[:8]}"
+
+    empty = await rest.post("/tools/board_digest", json={"session_uuid": peer["session_uuid"]})
+    assert empty.status_code == 200
+    assert empty.json() == {"status": "success", "digest": ""}
+
+    assert (await rest.post("/tools/board_status")).json()["status"] == "success"
+
+    lean, _app = stack
+    await lean.tool_registry["board_register"]["implementation"](caller=peer)
+    opened = await lean.tool_registry["board_open"]["implementation"](
+        caller=owner,
+        slug=slug,
+        title="t",
+        contract="c",
+        invitees=[{"name": "peer"}],
+        mode="now",
+    )
+    assert opened["status"] == "success", opened
+
+    full = await rest.post("/tools/board_digest", json={"session_uuid": peer["session_uuid"]})
+    assert full.status_code == 200
+    body = full.json()
+    assert body["status"] == "success"
+    assert f"/board join {slug}" in body["digest"]
+
+    status = await rest.post("/tools/board_status", json={})
+    assert status.status_code == 200
+    assert slug in [b["slug"] for b in status.json()["boards"]]
+
+
+async def test_rest_board_digest_requires_session_uuid(rest):
+    for payload in ({}, {"session_uuid": ""}):
+        resp = await rest.post("/tools/board_digest", json=payload)
+        assert resp.status_code == 400
+        assert resp.json() == {"status": "error", "error": "invalid_params"}
+    resp = await rest.post("/tools/board_digest")
+    assert resp.status_code == 400
+
+
 async def test_schema_validation_applies_to_board_tools(call):
     bad = await call(
         "board_post", {"caller": make_caller("a"), "slug": "s", "kind": "update", "bogus": 1}

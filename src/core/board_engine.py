@@ -74,12 +74,14 @@ _PUSH_ROWS_SELECT = (
 # Owner-gone evidence, shared by the claim check and the digest query.
 _OWNER_PUSH_STATE_SQL = (
     "SELECT pu.state FROM board_pushes pu JOIN board_members om ON om.id = pu.member_id "
-    "WHERE om.board_id = {board} AND om.session_uuid = {owner} ORDER BY pu.id DESC LIMIT 1"
+    "WHERE om.board_id = {board} AND om.session_uuid = {owner} AND pu.state <> 'coalesced' "
+    "ORDER BY pu.id DESC LIMIT 1"
 )
 
 _DIGEST_SQL = (
     "SELECT m.id AS member_id, m.role, m.invite_mode, m.last_read_seq, "
-    "b.id AS board_id, b.slug, b.owner_uuid, b.created_at AS board_created, "
+    "b.id AS board_id, b.slug, b.status AS board_status, b.owner_uuid, "
+    "b.created_at AS board_created, "
     "(SELECT COUNT(*) FROM board_posts p WHERE p.board_id = b.id "
     "AND p.seq > m.last_read_seq AND p.author_uuid <> ?) AS unread, "
     "(SELECT COUNT(*) FROM board_posts p WHERE p.board_id = b.id "
@@ -101,8 +103,12 @@ _DIGEST_SQL = (
     + _OWNER_PUSH_STATE_SQL.format(board="b.id", owner="b.owner_uuid")
     + ") AS owner_push_state "
     "FROM board_members m JOIN board_boards b ON b.id = m.board_id "
-    "WHERE m.session_uuid = ? AND b.status = 'open'"
+    "WHERE m.session_uuid = ? AND (b.status = 'open' OR (b.status = 'closed' "
+    "AND m.role IN ('owner', 'member') AND EXISTS (SELECT 1 FROM board_posts c "
+    "WHERE c.board_id = b.id AND c.kind = 'close' AND c.seq > m.last_read_seq "
+    "AND c.author_uuid <> ?)))"
 )
+_DIGEST_PARAMS = 6
 
 
 class BoardError(Exception):
@@ -183,7 +189,7 @@ def _fit(prefix: str, quoted: str | None, suffix: str) -> str:
     if quoted is None:
         return _clip(prefix + suffix, DIGEST_LINE_MAX_CHARS)
     room = DIGEST_LINE_MAX_CHARS - len(prefix) - len(suffix) - 2
-    return f'{prefix}"{_clip(quoted, max(room, 0))}"{suffix}'
+    return _clip(f'{prefix}"{_clip(quoted, max(room, 0))}"{suffix}', DIGEST_LINE_MAX_CHARS)
 
 
 def _days(delta: timedelta) -> int:
@@ -258,8 +264,14 @@ class BoardEngine:
         await self._touch(tx, caller, now)
         await self._sweep(tx, now)
 
-    async def _board(self, tx: BoardTx, slug: str) -> dict[str, Any]:
-        row = await tx.fetchrow("SELECT * FROM board_boards WHERE slug = ?", slug)
+    async def _board(self, tx: BoardTx, slug: str, *, lock: bool = False) -> dict[str, Any]:
+        """Fetch a board; lock=True takes the PG board-row lock before any validation.
+
+        Every write path locks the board row first (then member rows), so status,
+        ownership and membership checks are made on the state the write sees.
+        """
+        sql = "SELECT * FROM board_boards WHERE slug = ?" + (tx.board_lock if lock else "")
+        row = await tx.fetchrow(sql, slug)
         if row is None:
             raise BoardError("unknown_board", f"no board with slug '{slug}'")
         return row
@@ -485,13 +497,15 @@ class BoardEngine:
             else:
                 sql += "AND m.invite_ref IS NULL"
             resolved: list[str] = []
-            for row in await tx.fetch(sql, *args):
+            # Row-locked on PG so two matching sessions cannot both claim one invite.
+            for row in await tx.fetch(sql + tx.for_update, *args):
                 existing = await self._member(tx, row["board_id"], c.session_uuid)
                 if existing is not None:
                     await tx.execute("DELETE FROM board_members WHERE id = ?", row["id"])
                 else:
                     await tx.execute(
-                        "UPDATE board_members SET session_uuid = ? WHERE id = ?",
+                        "UPDATE board_members SET session_uuid = ? "
+                        "WHERE id = ? AND session_uuid IS NULL",
                         c.session_uuid,
                         row["id"],
                     )
@@ -525,7 +539,8 @@ class BoardEngine:
                 raise BoardError("slug_taken", f"a board with slug '{slug}' already exists")
             created = await tx.fetch(
                 "INSERT INTO board_boards (slug, title, contract, owner_uuid, status, "
-                "created_by_uuid, created_at) VALUES (?, ?, ?, ?, 'open', ?, ?) RETURNING id",
+                "created_by_uuid, created_at) VALUES (?, ?, ?, ?, 'open', ?, ?) "
+                "ON CONFLICT (slug) DO NOTHING RETURNING id",
                 slug,
                 title,
                 contract.strip(),
@@ -533,6 +548,8 @@ class BoardEngine:
                 c.session_uuid,
                 now,
             )
+            if not created:  # lost a concurrent open on the same slug
+                raise BoardError("slug_taken", f"a board with slug '{slug}' already exists")
             board_id = int(created[0]["id"])
             await tx.execute(
                 "INSERT INTO board_members (board_id, session_uuid, role, joined_at, "
@@ -632,7 +649,7 @@ class BoardEngine:
         now = self.now()
         async with self._tx() as tx:
             await self._begin(tx, c, now)
-            board = await self._board(tx, slug)
+            board = await self._board(tx, slug, lock=True)
             self._open(board)
             await self._active_member(tx, board, c.session_uuid)
             post, skipped = await self._invite(tx, board, c, addrs, mode, now)
@@ -650,7 +667,7 @@ class BoardEngine:
         now = self.now()
         async with self._tx() as tx:
             await self._begin(tx, c, now)
-            board = await self._board(tx, slug)
+            board = await self._board(tx, slug, lock=True)
             self._open(board)
             member = await self._member(tx, board["id"], c.session_uuid)
             if member is not None and member["role"] == "invited":
@@ -686,12 +703,12 @@ class BoardEngine:
             args.append(caller.session_ref)
         else:
             sql += "AND invite_ref IS NULL"
-        row = await tx.fetchrow(sql, *args)
+        row = await tx.fetchrow(sql + tx.board_lock, *args)
         if row is None:
             return None
         await tx.execute(
             "UPDATE board_members SET session_uuid = ?, role = 'member', joined_at = ? "
-            "WHERE id = ?",
+            "WHERE id = ? AND session_uuid IS NULL",
             caller.session_uuid,
             now,
             row["id"],
@@ -761,7 +778,7 @@ class BoardEngine:
         now = self.now()
         async with self._tx() as tx:
             await self._begin(tx, c, now)
-            board = await self._board(tx, slug)
+            board = await self._board(tx, slug, lock=True)
             member = await self._member(tx, board["id"], c.session_uuid)
             if member is None:
                 raise BoardError("not_member", f"not a member of board '{slug}'")
@@ -801,7 +818,7 @@ class BoardEngine:
         now = self.now()
         async with self._tx() as tx:
             await self._begin(tx, c, now)
-            board = await self._board(tx, slug)
+            board = await self._board(tx, slug, lock=True)
             await self._active_member(tx, board, c.session_uuid)
             self._open(board)
             if kind == "decided" and board["owner_uuid"] != c.session_uuid:
@@ -971,7 +988,7 @@ class BoardEngine:
         now = self.now()
         async with self._tx() as tx:
             await self._begin(tx, c, now)
-            board = await self._board(tx, slug)
+            board = await self._board(tx, slug, lock=True)
             self._open(board)
             await self._active_member(tx, board, c.session_uuid)
             is_self = target.name == c.session_name and target.ref in (None, c.session_ref)
@@ -1030,7 +1047,7 @@ class BoardEngine:
         now = self.now()
         async with self._tx() as tx:
             await self._begin(tx, c, now)
-            board = await self._board(tx, slug)
+            board = await self._board(tx, slug, lock=True)
             self._open(board)
             await self._active_member(tx, board, c.session_uuid)
             if board["owner_uuid"] != c.session_uuid:
@@ -1168,7 +1185,7 @@ class BoardEngine:
                     return {"status": "success", "digest": ""}
                 text = f"[round-table] invite pending, run /board register (session {session_uuid})"
                 return {"status": "success", "digest": text}
-            rows = await tx.fetch(_DIGEST_SQL, *([session_uuid] * 5))
+            rows = await tx.fetch(_DIGEST_SQL, *([session_uuid] * _DIGEST_PARAMS))
             owed = await tx.fetch(
                 _PUSH_ROWS_SELECT + "po.author_uuid = ? AND pu.created_at < ? "
                 "ORDER BY pu.post_seq, pu.id",
@@ -1213,6 +1230,8 @@ class BoardEngine:
             if int(r["unread"]) > 0:
                 unread_rows.append(r)
                 boards_seen.add(r["slug"])
+            if r.get("board_status", "open") != "open":
+                continue  # closed board: only its unread close post is surfaced
             if r["role"] == "member":
                 seen = as_datetime(r["owner_seen"])
                 owner = r["owner_name"] or _short(r["owner_uuid"])

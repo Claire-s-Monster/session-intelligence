@@ -46,8 +46,10 @@ MODE_SCHEMA: dict[str, Any] = {
 SLUG_SCHEMA: dict[str, Any] = {"type": "string", "description": "Board slug"}
 
 _ERRORS = (
-    "Errors return status=error with a `code`: unknown_board, board_closed, not_member, "
-    "not_owner, owner_must_transfer, slug_taken, over_length, ambiguous_address."
+    "Errors return status=error with a `code` (non-exhaustive): invalid_caller, "
+    "invalid_params, invalid_kind, invalid_refs, unknown_board, unknown_post, "
+    "unknown_address, board_closed, not_member, not_owner, not_author, already_owner, "
+    "owner_must_transfer, not_needs_user, slug_taken, over_length, ambiguous_address."
 )
 
 _CALLER_EX = {"session_uuid": "0a1b2c3d-0000-4000-8000-000000000001", "session_name": "event-bus"}

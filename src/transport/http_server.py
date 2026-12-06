@@ -1122,9 +1122,17 @@ curl -X POST http://127.0.0.1:4002/tools/agent_query_learnings \\
             body = json.loads(raw)
             return body if isinstance(body, dict) else {}
 
+        def _check_api_key(x_api_key: str | None) -> None:
+            if self.security_config.require_api_key and self.security_config.api_key:
+                validate_api_key(x_api_key, self.security_config.api_key)
+
         @app.post("/tools/board_digest")
-        async def board_digest(request: Request) -> JSONResponse:
+        async def board_digest(
+            request: Request,
+            x_api_key: str | None = Header(None, alias="X-API-Key"),
+        ) -> JSONResponse:
             """Plain-text board digest for a session (cheap REST access for hooks)."""
+            _check_api_key(x_api_key)
             try:
                 body = await _optional_json_body(request)
             except ValueError:
@@ -1139,8 +1147,12 @@ curl -X POST http://127.0.0.1:4002/tools/agent_query_learnings \\
             )
 
         @app.post("/tools/board_status")
-        async def board_status(request: Request) -> JSONResponse:
+        async def board_status(
+            request: Request,
+            x_api_key: str | None = Header(None, alias="X-API-Key"),
+        ) -> JSONResponse:
             """Board status summary (cheap REST access for hooks)."""
+            _check_api_key(x_api_key)
             return await _dispatch_board_tool(request, "board_status", {})
 
         @app.post("/tools/agent_query_learnings")

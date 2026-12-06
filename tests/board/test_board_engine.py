@@ -639,9 +639,18 @@ async def test_close_rules(board, db):
     assert (await post(board, owner))["code"] == "board_closed"
     again = await board.board_close(caller=owner, slug="hb-api", summary="again")
     assert again["code"] == "board_closed"
-    # closed boards drop out of digests but can still be read
-    assert (await board.board_digest(session_uuid=m0["session_uuid"]))["digest"] == ""
+    # a closed board shows its unread close post in the digest until it is read
+    unread = (await board.board_digest(session_uuid=m0["session_uuid"]))["digest"]
+    assert "hb-api" in unread and "close" in unread
     assert (await board.board_read(caller=m0, slug="hb-api"))["status"] == "success"
+    assert (await board.board_digest(session_uuid=m0["session_uuid"]))["digest"] == ""
+
+
+def test_fit_caps_whole_line_even_with_long_slug():
+    from core.board_engine import DIGEST_LINE_MAX_CHARS, _fit
+
+    line = _fit(f"- {'s' * 200}: 3 unread, last update ", "summary", " -> /board read x")
+    assert len(line) <= DIGEST_LINE_MAX_CHARS
 
 
 # ------------------------------------------------------------------ user view

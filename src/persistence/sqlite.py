@@ -616,17 +616,19 @@ class SQLiteBackend(BaseDatabaseBackend):
         """
         conn = self._ensure_connected()
 
-        try:
-            for session_data in sessions:
-                await self._save_session_on(conn, session_data)
-            for decision_data in decisions:
-                await self._save_decision_on(conn, decision_data)
-            for execution_data in executions:
-                await self._save_agent_execution_on(conn, execution_data)
-            await conn.commit()
-        except BaseException:
-            await conn.rollback()
-            raise
+        # Held for the whole batch so a board_tx cannot commit it half-written.
+        async with self._board_lock:
+            try:
+                for session_data in sessions:
+                    await self._save_session_on(conn, session_data)
+                for decision_data in decisions:
+                    await self._save_decision_on(conn, decision_data)
+                for execution_data in executions:
+                    await self._save_agent_execution_on(conn, execution_data)
+                await conn.commit()
+            except BaseException:
+                await conn.rollback()
+                raise
 
     async def _save_session_on(
         self, conn: aiosqlite.Connection, session_data: dict[str, Any]

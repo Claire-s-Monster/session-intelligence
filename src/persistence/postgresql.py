@@ -20,6 +20,8 @@ import asyncio
 import hashlib
 import json
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -48,6 +50,7 @@ from .base import (
     sanitize_dsn,
     walk_project_ancestors,
 )
+from .board_store import PG_BOARD_DDL, PgBoardTx, pg_board_schema
 
 logger = logging.getLogger(__name__)
 
@@ -121,6 +124,9 @@ _MIGRATIONS = (
     "created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), "
     "updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())",
     "CREATE INDEX IF NOT EXISTS idx_projects_parent ON projects(parent_name)",
+    # Round-table board: tables and indexes, also here so a mangled SCHEMA split
+    # can never leave existing databases without them.
+    *PG_BOARD_DDL,
 )
 
 
@@ -443,7 +449,7 @@ class PostgreSQLBackend(BaseDatabaseBackend):
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
     CREATE INDEX IF NOT EXISTS idx_projects_parent ON projects(parent_name);
-    """
+    """ + pg_board_schema()  # round-table board tables, rendered from one template
 
     def __init__(
         self,
@@ -559,6 +565,13 @@ class PostgreSQLBackend(BaseDatabaseBackend):
                 await conn.execute(_FINGERPRINT_INSERT, _SCHEMA_FINGERPRINT)
             finally:
                 await conn.execute("RESET lock_timeout")
+
+    @asynccontextmanager
+    async def board_tx(self) -> AsyncIterator[PgBoardTx]:
+        """One transaction on a pooled connection, for the round-table board."""
+        pool = self._ensure_connected()
+        async with pool.acquire() as conn, conn.transaction():
+            yield PgBoardTx(conn)
 
     async def close(self) -> None:
         """Close database connection pool."""

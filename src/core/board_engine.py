@@ -388,7 +388,14 @@ class BoardEngine:
         now: datetime,
         invite_member_ids: list[int] | None = None,
     ) -> PostResult:
-        """Insert a post and apply the push transition table in the same tx."""
+        """Insert a post and apply the push transition table in the same tx.
+
+        Every post path goes through here. On PG the board row is locked first
+        (then member rows in _eligible), so posts to one board take their seq
+        and commit in the same order and a reader cursor never skips a seq.
+        """
+        if tx.board_lock:
+            await tx.fetch("SELECT id FROM board_boards WHERE id = ?" + tx.board_lock, board["id"])
         inserted = await tx.fetch(
             "INSERT INTO board_posts (board_id, author_uuid, kind, summary, what_changed, "
             "needs_user, needs_user_resolved, refs, idempotency_key, created_at) "

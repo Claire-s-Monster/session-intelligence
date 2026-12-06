@@ -146,6 +146,7 @@ class BoardTx:
     """
 
     for_update = ""
+    board_lock = ""
     json_in = "?"
 
     def __init__(self, conn: Any) -> None:
@@ -167,6 +168,8 @@ class PgBoardTx(BoardTx):
     # OF m: the member select LEFT JOINs board_sessions, and PG refuses to lock
     # the nullable side of an outer join.
     for_update = " FOR UPDATE OF m"
+    # Taken before the post INSERT so seq allocation and commit follow board order.
+    board_lock = " FOR UPDATE"
     json_in = "CAST(? AS JSONB)"
 
     @staticmethod

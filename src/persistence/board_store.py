@@ -71,7 +71,8 @@ _DDL_TEMPLATE: tuple[str, ...] = (
     "state TEXT NOT NULL, "
     "created_at {TS} NOT NULL, "
     "sent_at {TS}, "
-    "bundled_into BIGINT)",
+    "bundled_into BIGINT, "
+    "leased_until {TS})",
     "CREATE INDEX IF NOT EXISTS idx_board_pushes_member_state ON board_pushes(member_id, state)",
     "CREATE INDEX IF NOT EXISTS idx_board_pushes_state_created ON board_pushes(state, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_board_pushes_post ON board_pushes(post_seq)",
@@ -149,6 +150,8 @@ class BoardTx:
 
     for_update = ""
     board_lock = ""
+    # Appended to a SELECT: lock its rows but skip those another tx holds.
+    skip_locked = ""
     json_in = "?"
 
     def __init__(self, conn: Any) -> None:
@@ -172,6 +175,7 @@ class PgBoardTx(BoardTx):
     for_update = " FOR UPDATE OF m"
     # Taken before the post INSERT so seq allocation and commit follow board order.
     board_lock = " FOR UPDATE"
+    skip_locked = " FOR UPDATE SKIP LOCKED"
     json_in = "CAST(? AS JSONB)"
 
     @staticmethod

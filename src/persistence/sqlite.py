@@ -371,8 +371,14 @@ class SQLiteBackend(BaseDatabaseBackend):
                 self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
         self._connection: aiosqlite.Connection | None = None
-        # One connection is shared by every coroutine, so board transactions
-        # (BEGIN IMMEDIATE ... COMMIT spanning awaits) must not interleave.
+        # File databases: board transactions run on a connection of their own,
+        # so a commit() by another coroutine on the shared connection can never
+        # commit a half-applied board transaction. SQLite's own write lock
+        # (BEGIN IMMEDIATE + busy timeout) serialises it against that connection.
+        self._board_connection: aiosqlite.Connection | None = None
+        # Serialises board transactions on their connection (and, for ":memory:",
+        # where a second connection would open a different database, against
+        # persist_batch on the shared one).
         self._board_lock = asyncio.Lock()
 
     @asynccontextmanager
@@ -380,12 +386,13 @@ class SQLiteBackend(BaseDatabaseBackend):
         """One BEGIN IMMEDIATE transaction for the round-table board."""
         if self._connection is None:
             raise RuntimeError("Database not initialized. Call initialize() first.")
-        conn = self._connection
+        dedicated = self._board_connection is not None
+        conn = self._board_connection or self._connection
         async with self._board_lock:
-            # Other coroutines share this connection and may hold an implicit
-            # transaction open across an await, so flush theirs and retry.
+            # ":memory:" only: the shared connection may hold another coroutine's
+            # implicit transaction open across an await, so flush it and retry.
             for attempt in range(3):
-                if conn.in_transaction:
+                if conn.in_transaction and not dedicated:
                     await conn.commit()
                 try:
                     await conn.execute("BEGIN IMMEDIATE")
@@ -557,23 +564,47 @@ class SQLiteBackend(BaseDatabaseBackend):
                     if "duplicate column" not in str(e).lower():
                         raise
 
-        # Board: handoff addressees and push bundling columns for older databases.
+        # Board: handoff addressees, push bundling and delivery-lease columns for
+        # older databases. Check and ALTER run inside one write transaction, so two
+        # processes upgrading the same file cannot both see the column missing.
         for _table, _col, _type in (
             ("board_posts", "to_addresses", "TEXT"),
             ("board_pushes", "bundled_into", "INTEGER"),
+            ("board_pushes", "leased_until", "TEXT"),
         ):
-            _cursor = await self._connection.execute(f"PRAGMA table_info({_table})")
-            _existing = {row[1] for row in await _cursor.fetchall()}
-            await _cursor.close()
-            if _col not in _existing:
-                await self._connection.execute(f"ALTER TABLE {_table} ADD COLUMN {_col} {_type}")  # noqa: S608
-                await self._connection.commit()
+            await self._add_column_serialised(_table, _col, _type)
+
+        if db_path != ":memory:":
+            self._board_connection = await aiosqlite.connect(db_path, timeout=30.0)
+            self._board_connection.row_factory = aiosqlite.Row
+            await self._board_connection.execute("PRAGMA foreign_keys=ON")
+            await self._board_connection.execute("PRAGMA busy_timeout=30000")
 
         self._is_connected = True
         logger.info(f"SQLite database initialized: {self.db_path}")
 
+    async def _add_column_serialised(self, table: str, column: str, col_type: str) -> None:
+        """Add a column if missing, with the check and ALTER in one write transaction."""
+        conn = self._ensure_connected()
+        if conn.in_transaction:
+            await conn.commit()
+        await conn.execute("BEGIN IMMEDIATE")
+        try:
+            cursor = await conn.execute(f"PRAGMA table_info({table})")
+            existing = {row[1] for row in await cursor.fetchall()}
+            await cursor.close()
+            if column not in existing:
+                await conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}")  # noqa: S608
+        except BaseException:
+            await conn.rollback()
+            raise
+        await conn.commit()
+
     async def close(self) -> None:
         """Close database connection."""
+        if self._board_connection:
+            await self._board_connection.close()
+            self._board_connection = None
         if self._connection:
             # Checkpoint WAL before closing
             try:

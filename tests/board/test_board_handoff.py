@@ -54,10 +54,11 @@ async def test_needs_user_handoff_pushes(board):
     assert len(out["push_to"]) == 2
 
 
-async def test_handoff_replay_returns_original_and_pushes_nothing_new(board, db):
+async def test_handoff_replay_returns_original_and_pushes_nothing_new(board, db, clock):
     owner, (m0, m1) = await team(board)
     first = await handoff(board, owner, [{"name": "member0"}], idempotency_key="h1")
     before = len(await rows(db, "SELECT id FROM board_pushes"))
+    clock.advance(minutes=11)  # past the first hand-out's lease
     retry = await handoff(board, owner, [{"name": "member0"}], idempotency_key="h1")
     assert retry["replayed"] is True
     assert retry["seq"] == first["seq"]
@@ -153,6 +154,7 @@ async def test_sqlite_migration_adds_columns_to_old_board_tables(tmp_path):
     conn.close()
     assert "to_addresses" in posts
     assert "bundled_into" in pushes
+    assert "leased_until" in pushes
 
 
 async def test_postgres_migration_adds_columns_to_old_board_tables(db):
@@ -160,15 +162,16 @@ async def test_postgres_migration_adds_columns_to_old_board_tables(db):
         pytest.skip("PostgreSQL only")
     prefixes = ("ALTER TABLE board_posts", "ALTER TABLE board_pushes")
     alters = [m for m in _MIGRATIONS if m.startswith(prefixes)]
-    assert len(alters) == 2
+    assert len(alters) == 3
     async with db.board_tx() as tx:
         await tx.execute("ALTER TABLE board_posts DROP COLUMN to_addresses")
         await tx.execute("ALTER TABLE board_pushes DROP COLUMN bundled_into")
+        await tx.execute("ALTER TABLE board_pushes DROP COLUMN leased_until")
         for stmt in alters:
             await tx.execute(stmt)
         found = await tx.fetch(
             "SELECT column_name FROM information_schema.columns "
             "WHERE table_name IN ('board_posts', 'board_pushes') "
-            "AND column_name IN ('to_addresses', 'bundled_into')"
+            "AND column_name IN ('to_addresses', 'bundled_into', 'leased_until')"
         )
-    assert {r["column_name"] for r in found} == {"to_addresses", "bundled_into"}
+    assert {r["column_name"] for r in found} == {"to_addresses", "bundled_into", "leased_until"}

@@ -131,6 +131,8 @@ _MIGRATIONS = (
     # board tables predate these columns.
     "ALTER TABLE board_posts ADD COLUMN IF NOT EXISTS to_addresses JSONB",
     "ALTER TABLE board_pushes ADD COLUMN IF NOT EXISTS bundled_into BIGINT",
+    # Delivery lease: one hand-out of an owed push at a time.
+    "ALTER TABLE board_pushes ADD COLUMN IF NOT EXISTS leased_until TIMESTAMPTZ",
 )
 
 

@@ -422,16 +422,24 @@ async def test_concurrent_posts_produce_one_owed_and_one_queued(board, db):
 # ------------------------------------------------------------------ idempotency
 
 
-async def test_idempotent_retry_returns_original_and_does_not_repush(board, db):
+async def test_idempotent_retry_returns_original_and_does_not_repush(board, db, clock):
     owner, (m0, m1) = await team(board)
     first = await post(board, m0, summary="once", idempotency_key="k1")
     pushes_before = len(await rows(db, "SELECT id FROM board_pushes"))
     retry = await post(board, m0, summary="once", idempotency_key="k1")
     assert retry["seq"] == first["seq"]
     assert retry["replayed"] is True
+    # the deliveries are still leased to the first hand-out
+    assert retry["push_to"] == []
+    assert retry["leased_count"] == 2
+    clock.advance(minutes=11)
+    retry = await post(board, m0, summary="once", idempotency_key="k1")
     assert sorted(t["member_id"] for t in retry["push_to"]) == sorted(
         t["member_id"] for t in first["push_to"]
     )
+    assert [t["delivery_key"] for t in retry["push_to"]] == [
+        t["delivery_key"] for t in first["push_to"]
+    ]
     assert len(await rows(db, "SELECT id FROM board_pushes")) == pushes_before
     assert len(await rows(db, "SELECT seq FROM board_posts WHERE kind = 'blocked'")) == 1
     other = await post(board, m0, summary="twice", idempotency_key="k2")
@@ -441,11 +449,12 @@ async def test_idempotent_retry_returns_original_and_does_not_repush(board, db):
     assert theirs["seq"] not in (first["seq"], other["seq"])
 
 
-async def test_retry_after_unsent_push_still_lists_owed_receivers(board):
+async def test_retry_after_unsent_push_still_lists_owed_receivers(board, clock):
     owner, (m0, _m1) = await team(board)
     first = await post(board, m0, summary="x", idempotency_key="k")
     sent = [first["push_to"][0]["member_id"]]
     await board.board_mark_pushed(caller=m0, seq=first["seq"], sent=sent, failed=[])
+    clock.advance(minutes=11)  # past the first hand-out's lease
     retry = await post(board, m0, summary="x", idempotency_key="k")
     assert [t["member_id"] for t in retry["push_to"]] == [first["push_to"][1]["member_id"]]
 

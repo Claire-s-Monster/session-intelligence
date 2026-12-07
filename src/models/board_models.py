@@ -52,6 +52,9 @@ class PushTarget(BaseModel):
     member_id: int
     line: str
     addressed: bool | None = None
+    # Stable per delivery (one push row): the same key on every hand-out, so a
+    # transport can drop a duplicate send.
+    delivery_key: str | None = None
 
 
 class PostResult(BaseModel):
@@ -59,6 +62,8 @@ class PostResult(BaseModel):
     push_to: list[PushTarget] = Field(default_factory=list)
     coalesced_count: int = 0
     replayed: bool = False
+    # Replay only: owed deliveries still leased to an earlier hand-out.
+    leased_count: int = 0
 
 
 class OpenResult(BaseModel):

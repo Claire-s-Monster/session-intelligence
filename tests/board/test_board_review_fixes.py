@@ -75,10 +75,11 @@ async def test_same_name_join_with_a_different_ref_keeps_the_live_member(board, 
     assert len(await _member_ids(db, first)) == 1
 
 
-async def test_restarted_session_rebinds_the_old_member_row_and_keeps_its_id(board, db):
+async def test_restarted_session_rebinds_the_old_member_row_and_keeps_its_id(board, db, clock):
     owner, (m0,) = await team(board, 1)
     (old_id,) = await _member_ids(db, m0)
     pending = await post(board, owner, kind="update", summary="for the old session")
+    clock.advance(minutes=1)  # a rebind needs a strictly newer name claim
     reborn = make_caller("member0")
     assert (await board.board_join(caller=reborn, slug="hb-api"))["status"] == "success"
     assert await _member_ids(db, reborn) == [old_id]
@@ -86,9 +87,10 @@ async def test_restarted_session_rebinds_the_old_member_row_and_keeps_its_id(boa
     assert await push_states(db, pending["seq"]) == ["owed"]
 
 
-async def test_register_resolving_an_invite_rebinds_the_old_row(board, db):
+async def test_register_resolving_an_invite_rebinds_the_old_row(board, db, clock):
     owner, (m0,) = await team(board, 1)
     (old_id,) = await _member_ids(db, m0)
+    clock.advance(minutes=1)  # a rebind needs a strictly newer name claim
     # an unresolved invite for the name, then a restarted member0 registers
     await board.board_invite(
         caller=owner, slug="hb-api", invitees=[{"name": "member0", "ref": "zz"}], mode="later"

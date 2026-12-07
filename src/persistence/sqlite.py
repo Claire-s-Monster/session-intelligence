@@ -578,13 +578,20 @@ class SQLiteBackend(BaseDatabaseBackend):
         # Board: handoff addressees, push bundling and delivery-lease columns for
         # older databases. Check and ALTER run inside one write transaction, so two
         # processes upgrading the same file cannot both see the column missing.
-        for _table, _col, _type in (
-            ("board_posts", "to_addresses", "TEXT"),
-            ("board_pushes", "bundled_into", "INTEGER"),
-            ("board_pushes", "leased_until", "TEXT"),
-            ("board_sessions", "name_seen_at", "TEXT"),
+        # name_seen_at is backfilled from last_seen_at once, when it is added
+        # (name resolution has no read-time fallback a heartbeat could revive).
+        for _table, _col, _type, _backfill in (
+            ("board_posts", "to_addresses", "TEXT", None),
+            ("board_pushes", "bundled_into", "INTEGER", None),
+            ("board_pushes", "leased_until", "TEXT", None),
+            (
+                "board_sessions",
+                "name_seen_at",
+                "TEXT",
+                "UPDATE board_sessions SET name_seen_at = last_seen_at WHERE name_seen_at IS NULL",
+            ),
         ):
-            await self._add_column_serialised(_table, _col, _type)
+            await self._add_column_serialised(_table, _col, _type, _backfill)
 
         if db_path != ":memory:":
             self._board_connection = await aiosqlite.connect(db_path, timeout=30.0)
@@ -595,8 +602,13 @@ class SQLiteBackend(BaseDatabaseBackend):
         self._is_connected = True
         logger.info(f"SQLite database initialized: {self.db_path}")
 
-    async def _add_column_serialised(self, table: str, column: str, col_type: str) -> None:
-        """Add a column if missing, with the check and ALTER in one write transaction."""
+    async def _add_column_serialised(
+        self, table: str, column: str, col_type: str, backfill: str | None = None
+    ) -> None:
+        """Add a column if missing, with the check and ALTER in one write transaction.
+
+        `backfill` runs in the same transaction, only when the column was added.
+        """
         conn = self._ensure_connected()
         if conn.in_transaction:
             await conn.commit()
@@ -607,6 +619,8 @@ class SQLiteBackend(BaseDatabaseBackend):
             await cursor.close()
             if column not in existing:
                 await conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}")  # noqa: S608
+                if backfill is not None:
+                    await conn.execute(backfill)
         except BaseException:
             await conn.rollback()
             raise

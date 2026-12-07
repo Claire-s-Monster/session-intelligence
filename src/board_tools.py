@@ -92,10 +92,12 @@ def build_board_registry(
         "Round-table board: register this session's name/ref, resolve pending invites and "
         "restore membership after /clear or a restart. A member row held by an older uuid "
         "with the same name is rebound to this uuid (member id, read cursor and pending "
-        "pushes kept) unless both carry different non-null refs. An owner row is rebound "
+        "pushes kept) when this uuid's stored ref does not conflict (both null, equal, or "
+        "the old one null) and its name claim is strictly newer. An owner row is rebound "
         "too and the board's owner follows (same name/ref, so not a transfer). Returns "
         "{session_uuid, resolved: [slugs whose invites resolved], rebound: [slugs whose "
-        "rows were rebound]}. " + _ERRORS,
+        "rows were rebound], merged: [slugs where old rows were folded into this uuid's "
+        "existing row, furthest read cursor kept]}. " + _ERRORS,
         caller,
         ["caller"],
         [{"caller": _CALLER_EX}],

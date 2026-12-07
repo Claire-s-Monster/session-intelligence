@@ -151,6 +151,9 @@ _MIGRATIONS = (
     "ALTER TABLE board_pushes ADD COLUMN IF NOT EXISTS leased_until TIMESTAMPTZ",
     # Ack key of a push moved by an owner reclaim: the member row it was created for.
     "ALTER TABLE board_pushes ADD COLUMN IF NOT EXISTS origin_member_id BIGINT",
+    # The push that set a member's throttle reservation (last_pushed_at): only a
+    # failed ack of that push gives the reservation back.
+    "ALTER TABLE board_members ADD COLUMN IF NOT EXISTS last_push_id BIGINT",
     # Name claim time: set only by calls that carry the caller's name, never by
     # the uuid-only digest heartbeat, so a stale name cannot stay live. Existing
     # rows are backfilled from last_seen_at ONCE, when the column is added: name

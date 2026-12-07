@@ -47,6 +47,7 @@ _DDL_TEMPLATE: tuple[str, ...] = (
     "joined_at {TS}, "
     "last_read_seq BIGINT NOT NULL DEFAULT 0, "
     "last_pushed_at {TS}, "
+    "last_push_id BIGINT, "
     "UNIQUE (board_id, session_uuid))",
     "CREATE INDEX IF NOT EXISTS idx_board_members_session ON board_members(session_uuid)",
     "CREATE INDEX IF NOT EXISTS idx_board_members_board ON board_members(board_id)",

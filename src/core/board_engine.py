@@ -678,7 +678,10 @@ class BoardEngine:
                     member["id"],
                 )
             await tx.execute(
-                "UPDATE board_members SET last_pushed_at = ? WHERE id = ?", now, member["id"]
+                "UPDATE board_members SET last_pushed_at = ?, last_push_id = ? WHERE id = ?",
+                now,
+                int(created[0]["id"]),
+                member["id"],
             )
         owed = await self._push_targets(tx, "pu.post_seq = ?", (seq,))
         return PostResult(seq=seq, push_to=[t for _, t in owed], coalesced_count=queued)
@@ -1168,6 +1171,14 @@ class BoardEngine:
           bundled rows (its ack then matches nothing, and the survivor still
           delivers the post to the same session). Bundled rows and carriers are
           never cancelled. Cancelled rows get bundled_into = NULL.
+        - Exception, several owed copies of one post (both rows' carriers): the
+          session is offered it once. An in-flight (leased) copy is kept, else
+          the best-ranked. Another copy's bundled rows for posts the kept copy
+          already advertises are cancelled; if nothing else is left it is
+          cancelled. Otherwise, with neither copy in flight, its remaining
+          bundled rows are folded into the kept copy and it is cancelled; with
+          one in flight it is parked (leased until its digest sweep), so it is
+          never handed out again but its ack key still resolves.
         - Settled history is never rewritten: posts' `to` lists stay as posted,
           and the ACTION prefix follows the ack key (the addressed member id).
 
@@ -1175,7 +1186,7 @@ class BoardEngine:
         order).
         """
         found = await tx.fetch(
-            "SELECT id, post_seq, member_id, state, bundled_into, "
+            "SELECT id, post_seq, member_id, state, bundled_into, created_at, leased_until, "
             f"{_ACK_KEY} AS ack_id FROM board_pushes "
             "WHERE member_id IN (?, ?) AND state IN ('owed', 'queued', 'bundled') "
             "ORDER BY id" + tx.board_lock,
@@ -1203,11 +1214,22 @@ class BoardEngine:
             ):
                 addressed[int(p["seq"])] = _addressed_ids(p["to_addresses"])
         state_rank = {"owed": 0, "bundled": 1, "queued": 2}
+        now = self.now()
+        bundles: dict[int, list[dict[str, Any]]] = {}
+        for row in found:
+            if row["state"] == "bundled":
+                bundles.setdefault(int(row["bundled_into"]), []).append(row)
 
         def pinned(row: dict[str, Any]) -> bool:
             return row["state"] == "bundled" or int(row["id"]) in carriers
 
+        def leased(row: dict[str, Any]) -> bool:
+            until = as_datetime(row["leased_until"])
+            return until is not None and until > now
+
         cancel: list[int] = []
+        fold: list[tuple[int, int]] = []  # (bundled row, carrier it now rides on)
+        park: list[tuple[int, datetime]] = []  # (carrier, lease until its sweep)
         for seq in shared:
             group = by_post[seq]
             to_ids = addressed.get(seq, set())
@@ -1221,8 +1243,42 @@ class BoardEngine:
                     int(row["id"]),
                 )
 
-            survivor = min(group, key=rank)
-            cancel.extend(int(r["id"]) for r in group if r is not survivor and not pinned(r))
+            owed = [r for r in group if r["state"] == "owed"]
+            if len(owed) < 2:
+                survivor = min(group, key=rank)
+                cancel.extend(int(r["id"]) for r in group if r is not survivor and not pinned(r))
+                continue
+            # Several owed copies of one post (a carrier among them): the session
+            # gets ONE. An in-flight copy is kept, else the best-ranked one.
+            keep = min(owed, key=lambda r: (0 if leased(r) else 1, *rank(r)))
+            fold_ok = not leased(keep)
+            carried = {int(b["post_seq"]) for b in bundles.get(int(keep["id"]), [])}
+            for other in owed:
+                if other is keep:
+                    continue
+                rest: list[dict[str, Any]] = []
+                for b in bundles.get(int(other["id"]), []):
+                    # keep already advertises this post: the duplicate goes
+                    if int(b["post_seq"]) in carried:
+                        cancel.append(int(b["id"]))
+                    else:
+                        rest.append(b)
+                if not rest:
+                    cancel.append(int(other["id"]))
+                elif fold_ok and not leased(other):
+                    # Neither copy is out with a sender, so keep's next
+                    # notification can advertise other's bundle instead.
+                    fold.extend((int(b["id"]), int(keep["id"])) for b in rest)
+                    carried.update(int(b["post_seq"]) for b in rest)
+                    cancel.append(int(other["id"]))
+                else:
+                    # keep is in flight and its notification cannot grow (an ack
+                    # would settle rows it never advertised). Park other: never
+                    # handed out again, still owed so its ack key resolves, and
+                    # swept to the digest with its bundle.
+                    created = as_datetime(other["created_at"]) or now
+                    park.append((int(other["id"]), created + OWED_TO_DIGEST))
+            cancel.extend(int(r["id"]) for r in group if r["state"] != "owed" and not pinned(r))
         if cancel:
             marks = ", ".join("?" for _ in cancel)
             await tx.execute(
@@ -1230,6 +1286,12 @@ class BoardEngine:
                 f"WHERE id IN ({marks})",
                 *cancel,
             )
+        for row_id, carrier in fold:
+            await tx.execute(
+                "UPDATE board_pushes SET bundled_into = ? WHERE id = ?", carrier, row_id
+            )
+        for row_id, until in park:
+            await tx.execute("UPDATE board_pushes SET leased_until = ? WHERE id = ?", until, row_id)
         # Handed-out rows keep their ack key; queued rows were never handed out
         # and simply become dst's.
         await tx.execute(
@@ -1565,19 +1627,30 @@ class BoardEngine:
     async def _release_throttle(tx: BoardTx, carriers: list[int]) -> None:
         """A failed carrier delivered nothing, so it gives back its 15-min reservation.
 
-        Only when the member's last_pushed_at is still this carrier's own
-        reservation (both are stamped with the same `now`).
+        Only when the reservation is this carrier's own, identified by push id
+        (board_members.last_push_id), never by timestamp: a push moved here by a
+        reclaim shares the surviving row's timestamp but never set its window.
+        A reservation from before last_push_id existed (NULL) falls back to the
+        timestamp, for a carrier that was never moved.
         """
         for carrier in carriers:
             row = await tx.fetchrow(
-                "SELECT member_id, created_at FROM board_pushes WHERE id = ?", carrier
+                "SELECT member_id, created_at, origin_member_id FROM board_pushes WHERE id = ?",
+                carrier,
             )
             if row is None:  # pragma: no cover - the carrier was just updated
                 continue
+            sql = "UPDATE board_members SET last_pushed_at = NULL, last_push_id = NULL "
+            if row["origin_member_id"] is not None:
+                await tx.execute(
+                    sql + "WHERE id = ? AND last_push_id = ?", row["member_id"], carrier
+                )
+                continue
             await tx.execute(
-                "UPDATE board_members SET last_pushed_at = NULL "
-                "WHERE id = ? AND last_pushed_at = ?",
+                sql + "WHERE id = ? AND (last_push_id = ? "
+                "OR (last_push_id IS NULL AND last_pushed_at = ?))",
                 row["member_id"],
+                carrier,
                 row["created_at"],
             )
 
@@ -1663,7 +1736,10 @@ class BoardEngine:
                 member["id"],
             )
             await tx.execute(
-                "UPDATE board_members SET last_pushed_at = ? WHERE id = ?", now, member["id"]
+                "UPDATE board_members SET last_pushed_at = ?, last_push_id = ? WHERE id = ?",
+                now,
+                int(row["id"]),
+                member["id"],
             )
             promoted.append(int(row["id"]))
         return promoted

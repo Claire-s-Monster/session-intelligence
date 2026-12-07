@@ -602,6 +602,7 @@ class SQLiteBackend(BaseDatabaseBackend):
             ("board_pushes", "bundled_into", "INTEGER", None),
             ("board_pushes", "leased_until", "TEXT", None),
             ("board_pushes", "origin_member_id", "INTEGER", None),
+            ("board_members", "last_push_id", "INTEGER", None),
             ("board_sessions", "name_seen_at", "TEXT", _backfill_name_seen_at),
         ):
             await self._add_column_serialised(_table, _col, _type, _backfill)

@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 
 import pytest
 
+from core.board_engine import ACTION_PREFIX
 from models.board_models import BoardAddress
 from persistence.board_store import as_datetime
 from persistence.postgresql import _BOARD_NAME_SEEN_MIGRATION, PostgreSQLBackend
@@ -763,6 +764,73 @@ async def test_transfer_resolves_the_target_among_members_only(board, db, clock)
     )
     assert out["status"] == "success", out
     assert await _owner_uuid(db, "hb") == member["session_uuid"]
+
+
+async def test_transfer_by_name_refuses_an_expired_member(board, db, clock):
+    """F1: a name-only transfer never hands the board to a member whose claim expired."""
+    owner = make_caller("lead")
+    member = make_caller("helper", ref="h1")
+    await board.board_register(caller=member)
+    await open_board(board, owner, "hb", [{"name": "helper"}], mode="later")
+    assert (await board.board_join(caller=member, slug="hb"))["status"] == "success"
+    clock.advance(days=4)
+    # a different live session now carries the name, under another ref, off the board
+    await board.board_list(caller=make_caller("helper", ref="h2"))
+    out = await board.board_transfer_owner(caller=owner, slug="hb", new_owner={"name": "helper"})
+    assert out["status"] == "error" and out["code"] == "stale_member", out
+    assert await _owner_uuid(db, "hb") == owner["session_uuid"]
+    # once the member's own session claims the name again, the transfer goes through
+    await board.board_list(caller=member)
+    out = await board.board_transfer_owner(
+        caller=owner, slug="hb", new_owner={"name": "helper", "ref": "h1"}
+    )
+    assert out["status"] == "success", out
+    assert await _owner_uuid(db, "hb") == member["session_uuid"]
+
+
+async def test_owner_reclaim_by_a_member_keeps_its_pending_pushes(board, db, clock):
+    """F2: reclaiming the owner row moves the member row's pending pushes, deduplicated."""
+    owner = make_caller("config", ref="c0nf19")
+    peer = make_caller("peer", ref="p1")
+    await board.board_register(caller=peer)
+    await open_board(board, owner, "cfg", [{"name": "peer"}], mode="later")
+    assert (await board.board_join(caller=peer, slug="cfg"))["status"] == "success"
+    (owner_row,) = await _member_ids(db, owner)
+    clock.advance(minutes=1)
+    # the /clear'd owner first joins under a scratch name, as a plain member
+    scratch = {"session_uuid": make_caller("x")["session_uuid"], "session_name": "scratch"}
+    assert (await board.board_join(caller=scratch, slug="cfg"))["status"] == "success"
+    (own_row,) = await _member_ids(db, scratch)
+    update = await post(board, peer, slug="cfg", kind="update", summary="both get this")
+    handoff = await post(
+        board, peer, slug="cfg", kind="handoff", summary="yours", to=[{"name": "scratch"}]
+    )
+    assert handoff["status"] == "success", handoff
+    clock.advance(minutes=1)
+    # now it takes its old name back and reclaims the board
+    reclaimed = {**owner, "session_uuid": scratch["session_uuid"]}
+    assert (await board.board_join(caller=reclaimed, slug="cfg"))["status"] == "success"
+    assert await _member_ids(db, reclaimed) == [owner_row]
+    assert await _owner_uuid(db, "cfg") == reclaimed["session_uuid"]
+
+    pending = await rows(
+        db,
+        "SELECT post_seq, member_id, state FROM board_pushes "
+        "WHERE state IN ('owed', 'queued', 'bundled') AND member_id IN (?, ?)",
+        owner_row,
+        own_row,
+    )
+    by_post = sorted((p["post_seq"], p["member_id"], p["state"]) for p in pending)
+    # one pending delivery per post, all on the surviving row; the handoff stays urgent
+    assert by_post == [
+        (update["seq"], owner_row, "owed"),
+        (handoff["seq"], owner_row, "owed"),
+    ], by_post
+    clock.advance(minutes=11)
+    owed = (await board.board_owed(caller=peer))["owed"]
+    lines = {o["seq"]: o for o in owed if o["member_id"] == owner_row}
+    assert lines[handoff["seq"]]["session_uuid"] == reclaimed["session_uuid"]
+    assert lines[handoff["seq"]]["line"].startswith(ACTION_PREFIX)
 
 
 async def test_concurrent_pg_migrators_backfill_once(db):

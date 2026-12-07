@@ -1095,9 +1095,10 @@ class BoardEngine:
         (a --continue fork inheriting the owner's name+ref must not take the
         board). Otherwise a member row, then an invite. The caller's own row
         (`own`) is removed first, so the old row's id, read cursor and pending
-        pushes carry over. An own owner/member row is only replaced to take over
-        a superseded owner row. Returns the caller's member row, or None when
-        nothing was rebound.
+        pushes carry over; own's pending pushes are moved onto it beforehand
+        (_move_pushes), so nothing addressed to the caller is lost. An own
+        owner/member row is only replaced to take over a superseded owner row.
+        Returns the caller's member row, or None when nothing was rebound.
         """
         if own is not None and own["role"] == "owner":
             return None
@@ -1109,6 +1110,10 @@ class BoardEngine:
         cursor = int(keep["last_read_seq"])
         if own is not None:
             cursor = max(cursor, int(own["last_read_seq"]))
+            # Deliveries addressed to the caller's own row (urgent handoffs
+            # included) follow it onto the surviving row instead of being
+            # cancelled with it.
+            await self._move_pushes(tx, int(own["id"]), int(keep["id"]))
             await self._remove_member(tx, own["id"])
         await tx.execute(
             "UPDATE board_members SET session_uuid = ?, last_read_seq = ? WHERE id = ?",
@@ -1124,6 +1129,91 @@ class BoardEngine:
                 owner_row["session_uuid"],
             )
         return await self._member(tx, board_id, caller.session_uuid)
+
+    async def _move_pushes(self, tx: BoardTx, src_id: int, dst_id: int) -> None:
+        """Move src's pending pushes onto dst, one pending delivery per post.
+
+        When both rows hold a pending push for the same post, the owed one
+        survives (it may be an addressed handoff that must stay urgent);
+        otherwise dst's copy does. A cancelled owed carrier hands its bundled
+        rows to the surviving owed copy, or back to 'queued' when that copy is
+        itself not owed. Handoff posts addressed to src are re-addressed to
+        dst so the moved delivery keeps its ACTION prefix. Push rows are
+        locked after the board and member rows (the post path's order).
+        """
+        pending = "state IN ('owed', 'queued', 'bundled')"
+        sql = (
+            "SELECT id, post_seq, state FROM board_pushes WHERE member_id = ? AND "
+            + pending
+            + " ORDER BY id"
+            + tx.board_lock
+        )
+        src = await tx.fetch(sql, src_id)
+        if not src:
+            return
+        dst: dict[int, dict[str, Any]] = {}
+        for row in await tx.fetch(sql, dst_id):
+            have = dst.get(int(row["post_seq"]))
+            if have is None or (row["state"] == "owed" and have["state"] != "owed"):
+                dst[int(row["post_seq"])] = row
+        cancel: list[int] = []
+        for row in src:
+            other = dst.get(int(row["post_seq"]))
+            if other is None:
+                continue
+            if row["state"] == "owed" and other["state"] != "owed":
+                cancel.append(int(other["id"]))
+                continue
+            cancel.append(int(row["id"]))
+            if row["state"] == "owed":
+                if other["state"] == "owed":
+                    await tx.execute(
+                        "UPDATE board_pushes SET bundled_into = ? "
+                        "WHERE bundled_into = ? AND state = 'bundled'",
+                        int(other["id"]),
+                        int(row["id"]),
+                    )
+                else:
+                    await tx.execute(
+                        "UPDATE board_pushes SET state = 'queued', bundled_into = NULL "
+                        "WHERE bundled_into = ? AND state = 'bundled'",
+                        int(row["id"]),
+                    )
+        if cancel:
+            marks = ", ".join("?" for _ in cancel)
+            await tx.execute(
+                f"UPDATE board_pushes SET state = 'cancelled' WHERE id IN ({marks})",  # noqa: S608
+                *cancel,
+            )
+        await tx.execute(
+            "UPDATE board_pushes SET member_id = ? WHERE member_id = ? AND " + pending,
+            dst_id,
+            src_id,
+        )
+        posts = await tx.fetch(
+            "SELECT seq, to_addresses FROM board_posts WHERE kind = 'handoff' "
+            "AND to_addresses IS NOT NULL "
+            "AND board_id = (SELECT board_id FROM board_members WHERE id = ?)",
+            dst_id,
+        )
+        for p in posts:
+            to_list = _json_list(p["to_addresses"])
+            if not any(a.get("member_id") == src_id for a in to_list):
+                continue
+            moved: list[dict[str, Any]] = []
+            for addr in to_list:
+                if addr.get("member_id") == src_id:
+                    addr = addr | {"member_id": dst_id}
+                if addr.get("member_id") == dst_id and any(
+                    m.get("member_id") == dst_id for m in moved
+                ):
+                    continue
+                moved.append(addr)
+            await tx.execute(
+                f"UPDATE board_posts SET to_addresses = {tx.json_in} WHERE seq = ?",
+                json.dumps(moved),
+                p["seq"],
+            )
 
     async def _drop_superseded(self, tx: BoardTx, board_id: int, caller: BoardCaller) -> bool:
         """Merge any superseded rows still left into the caller's row; True if any.
@@ -1663,8 +1753,17 @@ class BoardEngine:
             if is_self:
                 new_uuid: str = c.session_uuid
             else:
-                # Among this board's members only (not the global newest claim).
-                new_uuid = (await self._member_by_address(tx, board, target, now))["session_uuid"]
+                # Among this board's members only (not the global newest claim),
+                # and only a member whose own session still claims its name: a
+                # name-only address must not hand the board to an expired row.
+                found = await self._member_by_address(tx, board, target, now)
+                claimed = as_datetime(found["claimed_at"])
+                if claimed is None or claimed <= now - LIVE_SESSION_WINDOW:
+                    raise BoardError(
+                        "stale_member",
+                        f"'{_label(target)}' matches a member whose session is no longer live",
+                    )
+                new_uuid = found["session_uuid"]
             if new_uuid == board["owner_uuid"]:
                 raise BoardError("already_owner", "that session already owns the board")
             new_member = await self._member(tx, board["id"], new_uuid)

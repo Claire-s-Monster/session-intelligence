@@ -56,7 +56,7 @@ _ERRORS = (
     "Errors return status=error with a `code` (non-exhaustive): invalid_caller, "
     "invalid_params, invalid_kind, invalid_refs, unknown_board, unknown_post, "
     "unknown_address, board_closed, not_member, not_owner, not_author, already_owner, "
-    "owner_must_transfer, not_needs_user, slug_taken, over_length, ambiguous_address."
+    "owner_must_transfer, not_needs_user, slug_taken, over_length, ambiguous_address, stale_member."
 )
 
 _CALLER_EX = {"session_uuid": "0a1b2c3d-0000-4000-8000-000000000001", "session_name": "event-bus"}
@@ -306,7 +306,8 @@ def build_board_registry(
         "Round-table board: the owner hands the board to a member, or a member claims it "
         "when the owner is gone (3 days unseen or last push failed). Writes a handoff post "
         "addressed to the incoming owner (unless they are the caller) and returns "
-        "{owner, seq, push_to, coalesced_count}; send push_to like board_post's.",
+        "{owner, seq, push_to, coalesced_count}; send push_to like board_post's. "
+        "stale_member when the named member's session has not claimed its name for 3 days.",
         {**caller, "slug": SLUG_SCHEMA, "new_owner": ADDRESS_SCHEMA},
         ["caller", "slug", "new_owner"],
         [{"caller": _CALLER_EX, "slug": "hb-compat-event-api", "new_owner": {"name": "event-bus"}}],

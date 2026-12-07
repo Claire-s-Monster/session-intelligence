@@ -414,8 +414,19 @@ class SQLiteBackend(BaseDatabaseBackend):
         self._connection = await aiosqlite.connect(db_path)
         self._connection.row_factory = aiosqlite.Row
 
-        # Enable WAL mode for better concurrent access
-        await self._connection.execute("PRAGMA journal_mode=WAL")
+        await self._connection.execute("PRAGMA busy_timeout=30000")
+
+        # Enable WAL mode for better concurrent access. Switching the journal mode
+        # needs an exclusive lock and SQLite skips the busy handler for it, so
+        # concurrent first-time openers of one file must retry on "locked".
+        for attempt in range(50):
+            try:
+                await self._connection.execute("PRAGMA journal_mode=WAL")
+                break
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc).lower() or attempt == 49:
+                    raise
+                await asyncio.sleep(min(0.01 * (attempt + 1), 0.2))
         await self._connection.execute("PRAGMA foreign_keys=ON")
         await self._connection.execute("PRAGMA synchronous=NORMAL")
 

@@ -251,22 +251,24 @@ async def test_board_owed_hands_a_delivery_to_one_caller_per_lease(board, clock)
 
 
 async def test_concurrent_sqlite_upgrades_of_an_old_database_all_succeed(tmp_path):
-    path = tmp_path / "old.db"
-    conn = sqlite3.connect(path)
-    conn.execute(
-        "CREATE TABLE board_pushes (id INTEGER PRIMARY KEY AUTOINCREMENT, post_seq BIGINT "
-        "NOT NULL, member_id BIGINT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL)"
-    )
-    conn.commit()
-    conn.close()
-    backends = [SQLiteBackend(str(path)) for _ in range(4)]
-    try:
-        await asyncio.gather(*(b.initialize() for b in backends))
-    finally:
-        for b in backends:
-            await b.close()
-    conn = sqlite3.connect(path)
-    cols = [r[1] for r in conn.execute("PRAGMA table_info(board_pushes)")]
-    conn.close()
-    assert cols.count("leased_until") == 1
-    assert cols.count("bundled_into") == 1
+    # Repeat on fresh non-WAL files: the WAL switch race is timing dependent.
+    for round_no in range(20):
+        path = tmp_path / f"old{round_no}.db"
+        conn = sqlite3.connect(path)
+        conn.execute(
+            "CREATE TABLE board_pushes (id INTEGER PRIMARY KEY AUTOINCREMENT, post_seq BIGINT "
+            "NOT NULL, member_id BIGINT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL)"
+        )
+        conn.commit()
+        conn.close()
+        backends = [SQLiteBackend(str(path)) for _ in range(6)]
+        try:
+            await asyncio.gather(*(b.initialize() for b in backends))
+        finally:
+            for b in backends:
+                await b.close()
+        conn = sqlite3.connect(path)
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(board_pushes)")]
+        conn.close()
+        assert cols.count("leased_until") == 1
+        assert cols.count("bundled_into") == 1

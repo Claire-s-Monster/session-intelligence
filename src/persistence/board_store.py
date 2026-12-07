@@ -21,7 +21,8 @@ _DDL_TEMPLATE: tuple[str, ...] = (
     "session_name TEXT NOT NULL, "
     "session_ref TEXT, "
     "project_path TEXT, "
-    "last_seen_at {TS} NOT NULL)",
+    "last_seen_at {TS} NOT NULL, "
+    "name_seen_at {TS})",
     "CREATE INDEX IF NOT EXISTS idx_board_sessions_name ON board_sessions(session_name)",
     "CREATE TABLE IF NOT EXISTS board_boards ("
     "id {PK}, "

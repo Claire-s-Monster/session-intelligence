@@ -582,6 +582,7 @@ class SQLiteBackend(BaseDatabaseBackend):
             ("board_posts", "to_addresses", "TEXT"),
             ("board_pushes", "bundled_into", "INTEGER"),
             ("board_pushes", "leased_until", "TEXT"),
+            ("board_sessions", "name_seen_at", "TEXT"),
         ):
             await self._add_column_serialised(_table, _col, _type)
 

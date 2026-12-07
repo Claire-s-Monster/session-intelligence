@@ -133,6 +133,9 @@ _MIGRATIONS = (
     "ALTER TABLE board_pushes ADD COLUMN IF NOT EXISTS bundled_into BIGINT",
     # Delivery lease: one hand-out of an owed push at a time.
     "ALTER TABLE board_pushes ADD COLUMN IF NOT EXISTS leased_until TIMESTAMPTZ",
+    # Name claim time: set only by calls that carry the caller's name, never by
+    # the uuid-only digest heartbeat, so a stale name cannot stay live.
+    "ALTER TABLE board_sessions ADD COLUMN IF NOT EXISTS name_seen_at TIMESTAMPTZ",
 )
 
 

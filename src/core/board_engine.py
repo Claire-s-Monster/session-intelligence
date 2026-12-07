@@ -247,6 +247,32 @@ def _json_list(value: Any) -> list[dict[str, Any]]:
     return value if isinstance(value, list) else []
 
 
+def _current_claims(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop live name claims that a newer claim by another uuid supersedes.
+
+    Rows all carry one session_name. A row is superseded by a strictly newer
+    claim (claimed_at) that does not conflict with it: the same ref, or any
+    newer claim when the row itself has no ref. Two different non-null refs
+    never supersede each other (the HIGH2 rule of #270), and equal timestamps
+    are left for the caller to report as ambiguous. Evaluated at read time, so
+    an older claim is live again once the newer uuid renames itself.
+    """
+    stamped = [(r, as_datetime(r["claimed_at"])) for r in rows]
+    kept: list[dict[str, Any]] = []
+    for row, at in stamped:
+        superseded = any(
+            other is not row
+            and other_at is not None
+            and at is not None
+            and other_at > at
+            and (row["session_ref"] is None or other["session_ref"] == row["session_ref"])
+            for other, other_at in stamped
+        )
+        if not superseded:
+            kept.append(row)
+    return kept
+
+
 class BoardEngine:
     """Implements the board_* tools over a backend exposing ``board_tx()``."""
 
@@ -268,19 +294,30 @@ class BoardEngine:
         return database.board_tx()
 
     async def _touch(self, tx: BoardTx, caller: BoardCaller, now: datetime) -> None:
+        """Refresh the caller's registry row to its CURRENT name and ref.
+
+        A uuid has exactly one name. A renamed session (e.g. `--name` on a
+        `--continue`d conversation) drops the ref it carried under the old name
+        instead of keeping it, and name_seen_at records when this uuid last
+        claimed the name (the digest heartbeat only moves last_seen_at).
+        """
         await tx.execute(
             "INSERT INTO board_sessions "
-            "(session_uuid, session_name, session_ref, project_path, last_seen_at) "
-            "VALUES (?, ?, ?, ?, ?) "
+            "(session_uuid, session_name, session_ref, project_path, last_seen_at, "
+            "name_seen_at) VALUES (?, ?, ?, ?, ?, ?) "
             "ON CONFLICT (session_uuid) DO UPDATE SET "
+            "session_ref = CASE WHEN excluded.session_name = board_sessions.session_name "
+            "THEN COALESCE(excluded.session_ref, board_sessions.session_ref) "
+            "ELSE excluded.session_ref END, "
             "session_name = excluded.session_name, "
-            "session_ref = COALESCE(excluded.session_ref, board_sessions.session_ref), "
             "project_path = COALESCE(excluded.project_path, board_sessions.project_path), "
-            "last_seen_at = excluded.last_seen_at",
+            "last_seen_at = excluded.last_seen_at, "
+            "name_seen_at = excluded.name_seen_at",
             caller.session_uuid,
             caller.session_name,
             caller.session_ref,
             caller.project_path,
+            now,
             now,
         )
 
@@ -373,15 +410,26 @@ class BoardEngine:
     async def _resolve(
         self, tx: BoardTx, addr: BoardAddress, now: datetime
     ) -> tuple[str | None, str | None]:
-        """Address -> (uuid, ref). Unique live match resolves, none -> (None, None)."""
-        sql = "SELECT session_uuid, session_ref FROM board_sessions WHERE session_name = ? "
+        """Address -> (uuid, ref). Unique live claim resolves, none -> (None, None).
+
+        A claim is live when its uuid asserted the name within the live window
+        (name_seen_at, falling back to last_seen_at for rows written before the
+        column existed; the uuid-only digest heartbeat never counts). Among live
+        claims, see _current_claims: an older claim of the same name+ref by
+        another uuid is superseded, so only two different refs stay ambiguous.
+        """
+        sql = (
+            "SELECT session_uuid, session_ref, "
+            "COALESCE(name_seen_at, last_seen_at) AS claimed_at "
+            "FROM board_sessions WHERE session_name = ? "
+        )
         args: list[Any] = [addr.name]
         if addr.ref:
             sql += "AND session_ref = ? "
             args.append(addr.ref)
-        sql += "AND last_seen_at > ?"
+        sql += "AND COALESCE(name_seen_at, last_seen_at) > ?"
         args.append(now - LIVE_SESSION_WINDOW)
-        rows = await tx.fetch(sql, *args)
+        rows = _current_claims(await tx.fetch(sql, *args))
         if len(rows) > 1:
             raise BoardError(
                 "ambiguous_address",
@@ -652,9 +700,32 @@ class BoardEngine:
                 sql += "AND m.invite_ref IS NULL"
             resolved: list[str] = []
             candidates = await tx.fetch(sql + " ORDER BY m.board_id, m.id", *args)
+            # Boards where an older uuid with this name (and no conflicting ref)
+            # still holds a member row: a /clear or restart gave this session a
+            # new uuid, so take those rows over, as board_join does.
+            stale_sql = (
+                "SELECT DISTINCT m.board_id, b.slug FROM board_members m "
+                "JOIN board_boards b ON b.id = m.board_id "
+                "JOIN board_sessions s ON s.session_uuid = m.session_uuid "
+                "WHERE m.role <> 'owner' AND m.session_uuid <> ? AND s.session_name = ?"
+            )
+            stale_args: list[Any] = [c.session_uuid, c.session_name]
+            if c.session_ref:
+                stale_sql += " AND (s.session_ref IS NULL OR s.session_ref = ?)"
+                stale_args.append(c.session_ref)
+            stale = await tx.fetch(stale_sql + " ORDER BY m.board_id", *stale_args)
             # Lock order: boards, then the invite rows (re-checked under the lock,
             # so two matching sessions cannot both claim one invite).
-            await self._lock_boards(tx, [r["board_id"] for r in candidates])
+            await self._lock_boards(
+                tx, [r["board_id"] for r in candidates] + [r["board_id"] for r in stale]
+            )
+            rebound: list[str] = []
+            for row in stale:
+                own = await self._member(tx, row["board_id"], c.session_uuid, lock=True)
+                if own is None or own["role"] == "invited":
+                    if await self._rebind_superseded(tx, row["board_id"], c, own) is not None:
+                        rebound.append(row["slug"])
+                await self._drop_superseded(tx, row["board_id"], c)
             for row in candidates:
                 locked = await tx.fetchrow(
                     "SELECT id FROM board_members WHERE id = ? AND session_uuid IS NULL"
@@ -677,7 +748,12 @@ class BoardEngine:
                     )
                 await self._drop_superseded(tx, row["board_id"], c)
                 resolved.append(row["slug"])
-        return {"status": "success", "session_uuid": c.session_uuid, "resolved": resolved}
+        return {
+            "status": "success",
+            "session_uuid": c.session_uuid,
+            "resolved": resolved,
+            "rebound": rebound,
+        }
 
     @_guard
     async def board_open(

@@ -105,7 +105,16 @@ async def test_to_errors(board, db):
     assert missing["code"] == "invalid_params"
 
     twin = make_caller("member0")
-    await board.board_register(caller=twin)
+    # Registered by hand: board_register would rebind member0's row to the twin
+    # (same name, no conflicting ref), and this case needs two such members.
+    async with db.board_tx() as tx:
+        await tx.execute(
+            "INSERT INTO board_sessions (session_uuid, session_name, last_seen_at) "
+            "VALUES (?, ?, ?)",
+            twin["session_uuid"],
+            "member0",
+            board.now(),
+        )
     async with db.board_tx() as tx:
         await tx.execute(
             "INSERT INTO board_members (board_id, session_uuid, role, last_read_seq) "

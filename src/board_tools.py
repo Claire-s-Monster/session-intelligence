@@ -16,7 +16,9 @@ CALLER_SCHEMA: dict[str, Any] = {
     "type": "object",
     "description": (
         "Who is calling. session_uuid comes from the environment, session_name and "
-        "session_ref from the ListAgents header. Each call refreshes the registry row."
+        "session_ref from the ListAgents header. Always pass your CURRENT name and ref, "
+        "never a cached caller: each call sets this uuid's registry row to them (a renamed "
+        "session drops the ref it had under its old name) and re-claims the name."
     ),
     "properties": {
         "session_uuid": {"type": "string"},
@@ -29,7 +31,12 @@ CALLER_SCHEMA: dict[str, Any] = {
 
 ADDRESS_SCHEMA: dict[str, Any] = {
     "type": "object",
-    "description": "A ListAgents name, plus ref only when two live sessions share the name",
+    "description": (
+        "A ListAgents name, plus ref when two live sessions share the name. Only sessions "
+        "that claimed the name in the last 3 days count, and a newer claim of the same "
+        "name+ref (e.g. after /clear) supersedes an older uuid's. With ref, name+ref must "
+        "match; ambiguous_address only when different refs remain."
+    ),
     "properties": {"name": {"type": "string"}, "ref": {"type": "string"}},
     "required": ["name"],
 }
@@ -82,8 +89,12 @@ def build_board_registry(
     r["board_register"] = _tool(
         wrap,
         engine.board_register,
-        "Round-table board: register this session's name/ref and resolve pending invites. "
-        + _ERRORS,
+        "Round-table board: register this session's name/ref, resolve pending invites and "
+        "restore membership after /clear or a restart. A non-owner member row held by an "
+        "older uuid with the same name is rebound to this uuid (member id, read cursor and "
+        "pending pushes kept) unless both carry different non-null refs. Returns "
+        "{session_uuid, resolved: [slugs whose invites resolved], rebound: [slugs whose "
+        "rows were rebound]}. " + _ERRORS,
         caller,
         ["caller"],
         [{"caller": _CALLER_EX}],

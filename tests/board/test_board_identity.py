@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+import uuid as uuidlib
 from datetime import UTC, datetime
 
+import pytest
+
 from models.board_models import BoardAddress
+from persistence.board_store import as_datetime
+from persistence.postgresql import _BOARD_NAME_SEEN_MIGRATION, PostgreSQLBackend
 from tests.board.conftest import make_caller, rows
 from tests.board.test_board_engine import _member_ids, _member_ids_or_none, open_board, post
 
@@ -439,29 +445,36 @@ async def test_merged_stale_rows_keep_the_furthest_cursor_and_are_reported(board
     await board.board_register(caller=old)
     await open_board(board, owner, "hb", [{"name": "worker"}], mode="later")
     assert (await board.board_join(caller=old, slug="hb"))["status"] == "success"
-    for i in range(3):
-        await post(board, owner, slug="hb", kind="update", summary=f"u{i}")
-    assert (await board.board_read(caller=old, slug="hb"))["status"] == "success"
-    (cursor,) = await rows(
-        db, "SELECT last_read_seq FROM board_members WHERE session_uuid = ?", old["session_uuid"]
-    )
-    assert cursor["last_read_seq"] > 0
 
     # a second uuid with the same name+ref joins at the same instant as old's last
     # claim (a tie, so nothing is rebound and it gets a fresh member row)...
     new = {**old, "session_uuid": make_caller("x")["session_uuid"]}
     assert (await board.board_join(caller=new, slug="hb"))["status"] == "success"
     assert len(await _member_ids_or_none(db, old)) == 1
-    # ...then registers later, so old's row is superseded and merges into new's
+
+    async def cursor_of(who):
+        (row,) = await rows(
+            db,
+            "SELECT last_read_seq FROM board_members WHERE session_uuid = ?",
+            who["session_uuid"],
+        )
+        return row["last_read_seq"]
+
+    # ...posts arrive after that join and only old reads them, so old's cursor
+    # is strictly ahead of new's: only cursor preservation can carry it over
+    for i in range(3):
+        await post(board, owner, slug="hb", kind="update", summary=f"u{i}")
+    assert (await board.board_read(caller=old, slug="hb"))["status"] == "success"
+    old_cursor = await cursor_of(old)
+    assert old_cursor > await cursor_of(new)
+
+    # ...then new registers later, so old's row is superseded and merges into new's
     clock.advance(minutes=1)
     out = await board.board_register(caller=new)
     assert out["rebound"] == []
     assert out["merged"] == ["hb"]
     assert await _member_ids_or_none(db, old) == []
-    (kept,) = await rows(
-        db, "SELECT last_read_seq FROM board_members WHERE session_uuid = ?", new["session_uuid"]
-    )
-    assert kept["last_read_seq"] == cursor["last_read_seq"]
+    assert await cursor_of(new) == old_cursor
 
 
 async def test_continue_with_inherited_name_does_not_take_the_board(board, db, clock):
@@ -523,3 +536,272 @@ async def test_register_rebinds_a_row_whose_old_ref_was_null(board, db, clock):
     out = await board.board_register(caller=reborn)
     assert out["rebound"] == ["hb"]
     assert await _member_ids(db, reborn) == [old_id]
+
+
+# ------------------------------------------------------------------ PR #271 Codex review 2
+
+
+def _pg_only(db):
+    if not isinstance(db, PostgreSQLBackend):
+        pytest.skip("PostgreSQL concurrency only")
+
+
+async def _blocked_or_done(db, task, timeout=5.0):
+    """Wait until `task` finished or some backend in this database waits on a lock."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        if task.done():
+            return
+        (n,) = await rows(
+            db,
+            "SELECT COUNT(*) AS n FROM pg_stat_activity "
+            "WHERE wait_event_type = 'Lock' AND datname = current_database()",
+        )
+        if n["n"] > 0:
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError("neither finished nor blocked on a lock")
+
+
+async def _stale_invite(board, owner, who, slug, clock):
+    """`who` claimed its name with a ref, went quiet; an invite of it stays unresolved."""
+    await board.board_list(caller=who)  # stores name + ref
+    clock.advance(days=4)
+    await open_board(
+        board,
+        owner,
+        slug,
+        [{"name": who["session_name"], "ref": who["session_ref"]}],
+        mode="later",
+    )
+    assert await _invited_uuid(db_of(board), slug) == [None]
+
+
+def db_of(board):
+    return board._get_database()
+
+
+async def test_register_without_ref_resolves_an_invite_by_its_stored_ref(board, db, clock):
+    """R1: unresolved invites match the STORED ref, as rebind does."""
+    worker = make_caller("worker", ref="w1")
+    await _stale_invite(board, make_caller("owner"), worker, "z", clock)
+    bare = {"session_uuid": worker["session_uuid"], "session_name": "worker"}
+    out = await board.board_register(caller=bare)
+    assert out["resolved"] == ["z"]
+    assert await _invited_uuid(db, "z") == [worker["session_uuid"]]
+
+
+async def test_join_without_ref_claims_the_invite_instead_of_a_second_row(board, db, clock):
+    """R1: join omitting the ref takes the unresolved invite row, not a fresh one."""
+    worker = make_caller("worker", ref="w1")
+    await _stale_invite(board, make_caller("owner"), worker, "j", clock)
+    (invite,) = await rows(
+        db,
+        "SELECT m.id FROM board_members m JOIN board_boards b ON b.id = m.board_id "
+        "WHERE b.slug = 'j' AND m.session_uuid IS NULL",
+    )
+    bare = {"session_uuid": worker["session_uuid"], "session_name": "worker"}
+    assert (await board.board_join(caller=bare, slug="j"))["status"] == "success"
+    assert await _member_ids(db, worker) == [invite["id"]]
+    left = await rows(db, "SELECT id FROM board_members WHERE session_uuid IS NULL")
+    assert left == []
+
+
+async def test_legacy_claim_text_without_fraction_backfills_canonically(tmp_path):
+    """R2: the SQLite backfill writes the canonical text form, not the legacy value."""
+    import sqlite3
+
+    from persistence.sqlite import SQLiteBackend
+
+    path = tmp_path / "legacy.db"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE board_sessions (session_uuid TEXT PRIMARY KEY, session_name TEXT NOT "
+        "NULL, session_ref TEXT, project_path TEXT, last_seen_at TEXT NOT NULL)"
+    )
+    conn.execute(
+        "INSERT INTO board_sessions VALUES ('u', 'n', NULL, NULL, '2026-12-06T12:00:00+00:00')"
+    )
+    conn.commit()
+    conn.close()
+    backend = SQLiteBackend(str(path))
+    await backend.initialize()
+    try:
+        (row,) = await rows(backend, "SELECT name_seen_at FROM board_sessions")
+        assert row["name_seen_at"] == "2026-12-06T12:00:00.000000+00:00"
+    finally:
+        await backend.close()
+
+
+async def test_tie_with_a_legacy_claim_text_does_not_transfer_the_owner(board, db, clock):
+    """R2: a legacy stored claim at the same instant is a tie, never an older claim."""
+    owner = make_caller("config", ref="c0nf19")
+    await open_board(board, owner, "cfg")
+    legacy = clock() if isinstance(db, PostgreSQLBackend) else "2026-12-06T12:00:00+00:00"
+    async with db.board_tx() as tx:
+        await tx.execute(
+            "UPDATE board_sessions SET name_seen_at = ? WHERE session_uuid = ?",
+            legacy,
+            owner["session_uuid"],
+        )
+    twin = {**owner, "session_uuid": make_caller("x")["session_uuid"]}
+    assert (await board.board_join(caller=twin, slug="cfg"))["status"] == "success"
+    assert await _owner_uuid(db, "cfg") == owner["session_uuid"]
+    assert (await board.board_register(caller=twin))["merged"] == []
+    assert len(await _member_ids_or_none(db, owner)) == 1
+
+
+async def test_delayed_call_does_not_roll_back_a_newer_claim(board, db, clock):
+    """R3: a call stamped earlier than the stored claim leaves the registry row alone."""
+    me = make_caller("old-name", ref="r1")
+    await board.board_register(caller=me)
+    clock.advance(minutes=2)
+    renamed = {"session_uuid": me["session_uuid"], "session_name": "new-name"}
+    await board.board_register(caller=renamed)
+    t2 = clock()
+    clock.advance(minutes=-1)  # a call issued before the rename commits after it
+    out = await board.board_register(caller=me)
+    assert out["status"] == "success"
+    (row,) = await rows(
+        db,
+        "SELECT session_name, session_ref, name_seen_at FROM board_sessions WHERE session_uuid = ?",
+        me["session_uuid"],
+    )
+    assert (row["session_name"], row["session_ref"]) == ("new-name", None)
+    assert as_datetime(row["name_seen_at"]) == t2
+
+
+async def test_old_uuid_read_racing_a_rebind_leaves_the_cursor_alone(board, db, clock):
+    """R4 (PG): an old uuid's read that waited on a rebind of its row advances nothing."""
+    _pg_only(db)
+    owner = make_caller("owner")
+    old = make_caller("worker", ref="w1")
+    await board.board_register(caller=old)
+    await open_board(board, owner, "hb", [{"name": "worker"}], mode="later")
+    assert (await board.board_join(caller=old, slug="hb"))["status"] == "success"
+    for i in range(3):
+        await post(board, owner, slug="hb", kind="update", summary=f"u{i}")
+    (mid,) = await _member_ids(db, old)
+    sql = "SELECT last_read_seq FROM board_members WHERE id = ?"
+    (before,) = await rows(db, sql, mid)
+
+    new_uuid = make_caller("x")["session_uuid"]
+    async with db.board_tx() as rebind:  # the rebind of board_join, held open
+        await rebind.execute(
+            "UPDATE board_members SET session_uuid = ? WHERE id = ?", new_uuid, mid
+        )
+        reader = asyncio.create_task(board.board_read(caller=old, slug="hb"))
+        await _blocked_or_done(db, reader)
+        assert not reader.done()
+    out = await reader
+    assert out["code"] == "not_member"
+    assert await rows(db, sql, mid) == [before]
+
+
+async def test_register_racing_an_invite_resolves_it(board, db, clock):
+    """R5 (PG): register and invite of one name serialise, so the invite resolves."""
+    _pg_only(db)
+    owner = make_caller("owner")
+    await open_board(board, owner, "race")
+    bob = make_caller("bob", ref="b1")
+    original = board._resolve
+    resolved = asyncio.Event()
+    release = asyncio.Event()
+
+    async def paused(tx, addr, now):
+        out = await original(tx, addr, now)
+        if addr.name == "bob":  # bob is unknown here: the invite will be unresolved
+            resolved.set()
+            await release.wait()
+        return out
+
+    board._resolve = paused
+    invite = asyncio.create_task(
+        board.board_invite(
+            caller=owner, slug="race", invitees=[{"name": "bob", "ref": "b1"}], mode="later"
+        )
+    )
+    await asyncio.wait_for(resolved.wait(), 5)
+    register = asyncio.create_task(board.board_register(caller=bob))
+    await _blocked_or_done(db, register)
+    release.set()
+    invited, registered = await asyncio.gather(invite, register)
+    assert invited["status"] == "success", invited
+    assert registered["resolved"] == ["race"]
+    assert await _invited_uuid(db, "race") == [bob["session_uuid"]]
+
+
+async def test_push_target_names_the_bound_member_not_a_newer_fork(board, db, clock):
+    """R6: a retained owner's push carries its own uuid, not a newer fork's."""
+    owner = make_caller("lead", ref="l1")
+    member = make_caller("helper")
+    await board.board_register(caller=member)
+    await open_board(board, owner, "hb", [{"name": "helper"}], mode="later")
+    assert (await board.board_join(caller=member, slug="hb"))["status"] == "success"
+    clock.advance(minutes=1)
+    fork = {**owner, "session_uuid": make_caller("x")["session_uuid"]}
+    assert (await board.board_register(caller=fork))["rebound"] == []
+    out = await post(board, member, slug="hb", kind="update", summary="hi")
+    (target,) = out["push_to"]
+    assert target["session_uuid"] == owner["session_uuid"]
+    assert target["address"] == {"name": "lead", "ref": "l1"}
+
+
+async def test_transfer_resolves_the_target_among_members_only(board, db, clock):
+    """R6: a newer non-member with the member's name+ref does not hijack a transfer."""
+    owner = make_caller("lead")
+    member = make_caller("helper", ref="h1")
+    await board.board_register(caller=member)
+    await open_board(board, owner, "hb", [{"name": "helper"}], mode="later")
+    assert (await board.board_join(caller=member, slug="hb"))["status"] == "success"
+    clock.advance(minutes=1)
+    fork = {**member, "session_uuid": make_caller("x")["session_uuid"]}
+    await board.board_list(caller=fork)  # newer claim of helper/h1, not a member
+    out = await board.board_transfer_owner(
+        caller=owner, slug="hb", new_owner={"name": "helper", "ref": "h1"}
+    )
+    assert out["status"] == "success", out
+    assert await _owner_uuid(db, "hb") == member["session_uuid"]
+
+
+async def test_concurrent_pg_migrators_backfill_once(db):
+    """R7 (PG): a second migrator waits on the lock and then skips the backfill."""
+    _pg_only(db)
+    schema = f"r7_{uuidlib.uuid4().hex[:10]}"
+    pool = db._pool
+    async with pool.acquire() as first, pool.acquire() as second:
+        await first.execute(f"CREATE SCHEMA {schema}")
+        try:
+            for conn in (first, second):
+                await conn.execute(f"SET search_path TO {schema}")
+            await first.execute(
+                "CREATE TABLE board_sessions (session_uuid TEXT PRIMARY KEY, session_name "
+                "TEXT NOT NULL, session_ref TEXT, project_path TEXT, "
+                "last_seen_at TIMESTAMPTZ NOT NULL)"
+            )
+            await first.execute(
+                "INSERT INTO board_sessions VALUES ('u-old', 'n', NULL, NULL, now())"
+            )
+            tx = first.transaction()
+            await tx.start()
+            await first.execute(_BOARD_NAME_SEEN_MIGRATION)
+            # an older writer's row with no claim, committed with the column add
+            await first.execute(
+                "INSERT INTO board_sessions (session_uuid, session_name, last_seen_at) "
+                "VALUES ('u-late', 'n', now())"
+            )
+            racing = asyncio.create_task(second.execute(_BOARD_NAME_SEEN_MIGRATION))
+            await _blocked_or_done(db, racing)
+            await tx.commit()
+            await racing
+            got = {
+                r["session_uuid"]: r["name_seen_at"]
+                for r in await first.fetch("SELECT session_uuid, name_seen_at FROM board_sessions")
+            }
+            assert got["u-old"] is not None
+            assert got["u-late"] is None
+        finally:
+            for conn in (first, second):
+                await conn.execute("RESET search_path")
+            await first.execute(f"DROP SCHEMA {schema} CASCADE")

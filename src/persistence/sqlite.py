@@ -15,7 +15,7 @@ import asyncio
 import json
 import logging
 import sqlite3
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -40,7 +40,7 @@ from .base import (
     get_session_max_age_hours,
     walk_project_ancestors,
 )
-from .board_store import SqliteBoardTx, sqlite_board_schema
+from .board_store import SqliteBoardTx, sqlite_board_schema, sqlite_ts
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +48,20 @@ logger = logging.getLogger(__name__)
 # summary reader goes through _decode_summary_row, so a column added here is
 # decoded on all of them instead of on whichever site remembered it.
 _SUMMARY_JSON_FIELDS = ("key_changes", "tags")
+
+
+async def _backfill_name_seen_at(conn: aiosqlite.Connection) -> None:
+    """Copy last_seen_at into the new name_seen_at column in canonical text form."""
+    cursor = await conn.execute(
+        "SELECT session_uuid, last_seen_at FROM board_sessions WHERE name_seen_at IS NULL"
+    )
+    found = await cursor.fetchall()
+    await cursor.close()
+    for session_uuid, last_seen_at in found:
+        await conn.execute(
+            "UPDATE board_sessions SET name_seen_at = ? WHERE session_uuid = ?",
+            (sqlite_ts(last_seen_at), session_uuid),
+        )
 
 
 class SQLiteBackend(BaseDatabaseBackend):
@@ -579,17 +593,15 @@ class SQLiteBackend(BaseDatabaseBackend):
         # older databases. Check and ALTER run inside one write transaction, so two
         # processes upgrading the same file cannot both see the column missing.
         # name_seen_at is backfilled from last_seen_at once, when it is added
-        # (name resolution has no read-time fallback a heartbeat could revive).
+        # (name resolution has no read-time fallback a heartbeat could revive),
+        # normalised to the canonical text form (sqlite_ts) so a legacy value
+        # without fractional seconds cannot sort before a new claim at the same
+        # instant.
         for _table, _col, _type, _backfill in (
             ("board_posts", "to_addresses", "TEXT", None),
             ("board_pushes", "bundled_into", "INTEGER", None),
             ("board_pushes", "leased_until", "TEXT", None),
-            (
-                "board_sessions",
-                "name_seen_at",
-                "TEXT",
-                "UPDATE board_sessions SET name_seen_at = last_seen_at WHERE name_seen_at IS NULL",
-            ),
+            ("board_sessions", "name_seen_at", "TEXT", _backfill_name_seen_at),
         ):
             await self._add_column_serialised(_table, _col, _type, _backfill)
 
@@ -603,7 +615,11 @@ class SQLiteBackend(BaseDatabaseBackend):
         logger.info(f"SQLite database initialized: {self.db_path}")
 
     async def _add_column_serialised(
-        self, table: str, column: str, col_type: str, backfill: str | None = None
+        self,
+        table: str,
+        column: str,
+        col_type: str,
+        backfill: Callable[[aiosqlite.Connection], Awaitable[None]] | None = None,
     ) -> None:
         """Add a column if missing, with the check and ALTER in one write transaction.
 
@@ -620,7 +636,7 @@ class SQLiteBackend(BaseDatabaseBackend):
             if column not in existing:
                 await conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}")  # noqa: S608
                 if backfill is not None:
-                    await conn.execute(backfill)
+                    await backfill(conn)
         except BaseException:
             await conn.rollback()
             raise

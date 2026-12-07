@@ -6,9 +6,10 @@ SQLite: BEGIN IMMEDIATE on a dedicated connection). The push-throttle decision
 and the owed-row inserts happen in the same transaction as the post insert.
 
 PostgreSQL lock order, on every write path: the caller's board_sessions row,
-then board rows (ascending id), then member rows (ascending id), then push
-rows. The lazy sweep runs in its own short transaction and skips locked rows,
-so it never holds push-row locks while another statement waits.
+then session-name advisory locks (sorted; register and invite only), then
+board rows (ascending id), then member rows (ascending id), then push rows.
+The lazy sweep runs in its own short transaction and skips locked rows, so it
+never holds push-row locks while another statement waits.
 """
 
 from __future__ import annotations
@@ -72,7 +73,8 @@ _MEMBER_SELECT = (
     "SELECT m.id, m.board_id, m.session_uuid, m.role, m.invite_mode, m.invite_name, "
     "m.invite_ref, m.invited_by_uuid, m.last_read_seq, m.last_pushed_at, "
     f"{_MEMBER_NAME} AS name, "
-    f"{_MEMBER_REF} AS ref "
+    f"{_MEMBER_REF} AS ref, "
+    "s.name_seen_at AS claimed_at "
     "FROM board_members m LEFT JOIN board_sessions s ON s.session_uuid = m.session_uuid "
 )
 
@@ -254,6 +256,17 @@ def _json_list(value: Any) -> list[dict[str, Any]]:
     return value if isinstance(value, list) else []
 
 
+def _older_claim(claimed_at: Any, mine: datetime) -> bool:
+    """True when a stored name claim is strictly older than `mine` (no claim counts).
+
+    Compared as instants in Python, never as stored text: a legacy SQLite value
+    without fractional seconds sorts before a new value for the same instant,
+    and a tie must never transfer anything.
+    """
+    at = as_datetime(claimed_at)
+    return at is None or at < mine
+
+
 def _current_claims(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Drop live name claims that a newer claim by another uuid supersedes.
 
@@ -307,6 +320,9 @@ class BoardEngine:
         `--continue`d conversation) drops the ref it carried under the old name
         instead of keeping it, and name_seen_at records when this uuid last
         claimed the name (the digest heartbeat only moves last_seen_at).
+
+        Monotonic: a delayed call stamped earlier than the stored claim leaves
+        the row alone, so it cannot roll back a rename or a newer claim time.
         """
         await tx.execute(
             "INSERT INTO board_sessions "
@@ -319,7 +335,9 @@ class BoardEngine:
             "session_name = excluded.session_name, "
             "project_path = COALESCE(excluded.project_path, board_sessions.project_path), "
             "last_seen_at = excluded.last_seen_at, "
-            "name_seen_at = excluded.name_seen_at",
+            "name_seen_at = excluded.name_seen_at "
+            "WHERE board_sessions.name_seen_at IS NULL "
+            "OR board_sessions.name_seen_at <= excluded.name_seen_at",
             caller.session_uuid,
             caller.session_name,
             caller.session_ref,
@@ -531,6 +549,7 @@ class BoardEngine:
             target = PushTarget(
                 address=_address(row["name"], row["ref"]),
                 member_id=row["member_id"],
+                session_uuid=row["member_uuid"],
                 line=line,
                 addressed=addressed,
                 delivery_key=f"board-push-{row['push_id']}",
@@ -695,19 +714,25 @@ class BoardEngine:
         now = self.now()
         async with self._tx() as tx:
             await self._touch(tx, c, now)
-            sql = (
-                "SELECT m.id, m.board_id, b.slug FROM board_members m "
-                "JOIN board_boards b ON b.id = m.board_id "
-                "WHERE m.session_uuid IS NULL AND m.invite_name = ? "
-            )
-            args: list[Any] = [c.session_name]
-            if c.session_ref:
-                sql += "AND (m.invite_ref IS NULL OR m.invite_ref = ?)"
-                args.append(c.session_ref)
-            else:
-                sql += "AND m.invite_ref IS NULL"
+            # Held to commit: an invite of this name either committed before the
+            # select below (and is matched) or resolves against this claim.
+            await tx.lock_names([c.session_name])
+            me = await self._stored_claim(tx, c)
             resolved: list[str] = []
-            candidates = await tx.fetch(sql + " ORDER BY m.board_id, m.id", *args)
+            candidates: list[dict[str, Any]] = []
+            if me is not None:
+                # Matched on the STORED ref (as rebind is): a call that omits its
+                # ref must not leave its invite unresolved.
+                ref_sql, ref_args = self._invite_ref_clause(me["session_ref"], "m.invite_ref")
+                candidates = await tx.fetch(
+                    "SELECT m.id, m.board_id, b.slug FROM board_members m "
+                    "JOIN board_boards b ON b.id = m.board_id "
+                    "WHERE m.session_uuid IS NULL AND m.invite_name = ?"
+                    + ref_sql
+                    + " ORDER BY m.board_id, m.id",
+                    c.session_name,
+                    *ref_args,
+                )
             # Boards where an older uuid with this name (no conflicting stored
             # ref, older name claim) still holds a non-owner member row: a /clear
             # or restart gave this session a new uuid, so take those rows over.
@@ -717,8 +742,9 @@ class BoardEngine:
             stale: list[dict[str, Any]] = []
             clause = await self._supersede_clause(tx, c)
             if clause is not None:
-                stale = await tx.fetch(
-                    "SELECT DISTINCT m.board_id, b.slug FROM board_members m "
+                found = await tx.fetch(
+                    "SELECT m.board_id, b.slug, s.name_seen_at AS claimed_at "
+                    "FROM board_members m "
                     "JOIN board_boards b ON b.id = m.board_id "
                     "JOIN board_sessions s ON s.session_uuid = m.session_uuid "
                     "WHERE m.session_uuid <> ? AND s.session_name = ? AND m.role <> 'owner'"
@@ -728,6 +754,11 @@ class BoardEngine:
                     c.session_name,
                     *clause[1],
                 )
+                for r in found:
+                    if _older_claim(r["claimed_at"], clause[2]) and all(
+                        s["board_id"] != r["board_id"] for s in stale
+                    ):
+                        stale.append({"board_id": r["board_id"], "slug": r["slug"]})
             # Lock order: boards, then the invite rows (re-checked under the lock,
             # so two matching sessions cannot both claim one invite).
             await self._lock_boards(
@@ -801,6 +832,7 @@ class BoardEngine:
         addrs = _addresses(invitees or [])
         now = self.now()
         async with self._session(c, now) as tx:
+            await tx.lock_names([a.name for a in addrs])  # see board_register
             if await tx.fetchrow("SELECT id FROM board_boards WHERE slug = ?", slug):
                 raise BoardError("slug_taken", f"a board with slug '{slug}' already exists")
             created = await tx.fetch(
@@ -914,6 +946,8 @@ class BoardEngine:
         addrs = _addresses(invitees)
         now = self.now()
         async with self._session(c, now) as tx:
+            # Before the board lock (lock order); see board_register.
+            await tx.lock_names([a.name for a in addrs])
             board = await self._board(tx, slug, lock=True)
             self._open(board)
             await self._active_member(tx, board, c.session_uuid)
@@ -960,7 +994,7 @@ class BoardEngine:
                     )
                     member = {"id": int(created[0]["id"]), "last_read_seq": 0}
             await self._drop_superseded(tx, board["id"], c)
-            result = await self._read(tx, board, member["id"], 20)
+            result = await self._read(tx, board, member["id"], 20, c.session_uuid)
         return result | {"status": "success"}
 
     async def _superseded(
@@ -981,7 +1015,7 @@ class BoardEngine:
         clause = await self._supersede_clause(tx, caller)
         if clause is None:
             return []
-        extra, extra_args = clause
+        extra, extra_args, mine = clause
         sql = _MEMBER_SELECT + (
             "WHERE m.board_id = ? AND m.session_uuid IS NOT NULL "
             "AND m.session_uuid <> ? AND s.session_name = ?"
@@ -994,28 +1028,47 @@ class BoardEngine:
         if rows and tx.for_update:
             locked = {int(r["id"]) for r in rows}
             rows = [r for r in await tx.fetch(sql, *args) if int(r["id"]) in locked]
-        return rows
+        return [r for r in rows if _older_claim(r["claimed_at"], mine)]
 
-    async def _supersede_clause(
-        self, tx: BoardTx, caller: BoardCaller
-    ) -> tuple[str, list[Any]] | None:
-        """SQL (on alias s) selecting registry rows the caller verifiably replaces.
+    @staticmethod
+    async def _stored_claim(tx: BoardTx, caller: BoardCaller) -> dict[str, Any] | None:
+        """The caller's registry row under the name it calls with, else None.
 
-        Compared against the caller's STORED registry row, not the request: a
-        call that omits its ref still carries the ref stored for its name. With
-        a stored ref, the other row's ref must be null or equal; without one,
-        only null-ref rows qualify (two different non-null refs are two live
-        sessions sharing a name and are never touched). The caller's name claim
-        must also be strictly newer than the other uuid's: a tie transfers
-        nothing. None when the caller has no claim on its name.
+        Identity rules (rebind, invite matching) use this STORED ref, not the
+        request's: a call that omits its ref still carries the ref stored for
+        its name. None when a newer claim renamed this uuid (see _touch).
         """
-        me = await tx.fetchrow(
+        return await tx.fetchrow(
             "SELECT session_ref, name_seen_at FROM board_sessions "
             "WHERE session_uuid = ? AND session_name = ?",
             caller.session_uuid,
             caller.session_name,
         )
-        if me is None or me["name_seen_at"] is None:
+
+    @staticmethod
+    def _invite_ref_clause(ref: str | None, column: str) -> tuple[str, list[Any]]:
+        """Unresolved invites a claim with this stored ref may take."""
+        if ref:
+            return f" AND ({column} IS NULL OR {column} = ?)", [ref]
+        return f" AND {column} IS NULL", []
+
+    async def _supersede_clause(
+        self, tx: BoardTx, caller: BoardCaller
+    ) -> tuple[str, list[Any], datetime] | None:
+        """SQL (on alias s) selecting registry rows the caller may replace, plus its claim time.
+
+        Compared against the caller's STORED registry row (_stored_claim). With
+        a stored ref, the other row's ref must be null or equal; without one,
+        only null-ref rows qualify (two different non-null refs are two live
+        sessions sharing a name and are never touched). The caller's name claim
+        must also be strictly newer than the other uuid's: a tie transfers
+        nothing. That comparison is made in Python on the returned instant
+        (_older_claim), never on stored text. None when the caller has no claim
+        on its name.
+        """
+        me = await self._stored_claim(tx, caller)
+        mine = as_datetime(me["name_seen_at"]) if me is not None else None
+        if me is None or mine is None:
             return None
         args: list[Any] = []
         if me["session_ref"] is not None:
@@ -1023,9 +1076,7 @@ class BoardEngine:
             args.append(me["session_ref"])
         else:
             sql = " AND s.session_ref IS NULL"
-        sql += " AND (s.name_seen_at IS NULL OR s.name_seen_at < ?)"
-        args.append(me["name_seen_at"])
-        return sql, args
+        return sql, args, mine
 
     async def _rebind_superseded(
         self,
@@ -1101,17 +1152,15 @@ class BoardEngine:
     async def _claim_unresolved_invite(
         self, tx: BoardTx, board: dict[str, Any], caller: BoardCaller, now: datetime
     ) -> dict[str, Any] | None:
+        me = await self._stored_claim(tx, caller)
+        if me is None:
+            return None
+        ref_sql, ref_args = self._invite_ref_clause(me["session_ref"], "invite_ref")
         sql = (
             "SELECT id, last_read_seq FROM board_members WHERE board_id = ? "
-            "AND session_uuid IS NULL AND invite_name = ? "
+            "AND session_uuid IS NULL AND invite_name = ?" + ref_sql + " ORDER BY id"
         )
-        args: list[Any] = [board["id"], caller.session_name]
-        if caller.session_ref:
-            sql += "AND (invite_ref IS NULL OR invite_ref = ?)"
-            args.append(caller.session_ref)
-        else:
-            sql += "AND invite_ref IS NULL"
-        row = await tx.fetchrow(sql + tx.board_lock, *args)
+        row = await tx.fetchrow(sql + tx.board_lock, board["id"], caller.session_name, *ref_args)
         if row is None:
             return None
         await tx.execute(
@@ -1124,10 +1173,18 @@ class BoardEngine:
         return row
 
     async def _read(
-        self, tx: BoardTx, board: dict[str, Any], member_id: int, limit: int
+        self, tx: BoardTx, board: dict[str, Any], member_id: int, limit: int, uuid: str
     ) -> dict[str, Any]:
+        """Posts after the member's cursor; advances it monotonically.
+
+        The cursor update is bound to `uuid`: on PG a read by an old uuid that
+        waited on a concurrent rebind (board_join) re-checks the row, finds it
+        bound to the new uuid and moves nothing.
+        """
         member = await tx.fetchrow(
-            "SELECT last_read_seq FROM board_members WHERE id = ?", member_id
+            "SELECT last_read_seq FROM board_members WHERE id = ? AND session_uuid = ?",
+            member_id,
+            uuid,
         )
         cursor = int(member["last_read_seq"]) if member else 0
         limit = max(1, min(int(limit), READ_LIMIT_MAX))
@@ -1145,9 +1202,11 @@ class BoardEngine:
         rows = rows[:limit]
         if rows:
             await tx.execute(
-                "UPDATE board_members SET last_read_seq = ? WHERE id = ? AND last_read_seq < ?",
+                "UPDATE board_members SET last_read_seq = ? "
+                "WHERE id = ? AND session_uuid = ? AND last_read_seq < ?",
                 rows[-1]["seq"],
                 member_id,
+                uuid,
                 rows[-1]["seq"],
             )
         posts = [
@@ -1177,8 +1236,12 @@ class BoardEngine:
         now = self.now()
         async with self._session(c, now) as tx:
             board = await self._board(tx, slug)
-            member = await self._active_member(tx, board, c.session_uuid)
-            result = await self._read(tx, board, member["id"], limit)
+            # Row-locked on PG: a concurrent rebind of this row to a new uuid
+            # either commits first (this read then finds no row) or waits.
+            member = await self._member(tx, board["id"], c.session_uuid, lock=True)
+            if member is None or member["role"] not in ("owner", "member"):
+                raise BoardError("not_member", f"not a member of board '{slug}'")
+            result = await self._read(tx, board, member["id"], limit, c.session_uuid)
         return result | {"status": "success"}
 
     @_guard
@@ -1263,6 +1326,36 @@ class BoardEngine:
             )
         return result.model_dump() | {"status": "success"}
 
+    async def _member_by_address(
+        self, tx: BoardTx, board: dict[str, Any], addr: BoardAddress, now: datetime
+    ) -> dict[str, Any]:
+        """The one active member whose current name (+ref) matches `addr`.
+
+        Resolved ONLY among the board's member rows (each by its bound uuid's
+        registry row), never through the global newest claim: a newer non-member
+        session with the same name+ref is not a member. The registry is
+        consulted only to tell not_member from unknown_address.
+        """
+        sql = _MEMBER_SELECT + f"WHERE m.board_id = ? AND {_MEMBER_NAME} = ?"
+        args: list[Any] = [board["id"], addr.name]
+        if addr.ref:
+            sql += f" AND {_MEMBER_REF} = ?"
+            args.append(addr.ref)
+        found = await tx.fetch(sql + " ORDER BY m.id", *args)
+        active = [m for m in found if m["role"] in ("owner", "member")]
+        if len(active) > 1:
+            raise BoardError(
+                "ambiguous_address",
+                f"{len(active)} members are named '{addr.name}'; pass ref to disambiguate",
+                name=addr.name,
+            )
+        if not active:
+            known = bool(found) or (await self._resolve(tx, addr, now))[0] is not None
+            if known:
+                raise BoardError("not_member", f"'{_label(addr)}' is not a board member")
+            raise BoardError("unknown_address", f"no live session matches '{_label(addr)}'")
+        return active[0]
+
     async def _resolve_to(
         self,
         tx: BoardTx,
@@ -1275,25 +1368,7 @@ class BoardEngine:
         out: list[dict[str, Any]] = []
         seen: set[int] = set()
         for addr in addrs:
-            sql = _MEMBER_SELECT + f"WHERE m.board_id = ? AND {_MEMBER_NAME} = ?"
-            args: list[Any] = [board["id"], addr.name]
-            if addr.ref:
-                sql += f" AND {_MEMBER_REF} = ?"
-                args.append(addr.ref)
-            found = await tx.fetch(sql + " ORDER BY m.id", *args)
-            active = [m for m in found if m["role"] in ("owner", "member")]
-            if len(active) > 1:
-                raise BoardError(
-                    "ambiguous_address",
-                    f"{len(active)} members are named '{addr.name}'; pass ref to disambiguate",
-                    name=addr.name,
-                )
-            if not active:
-                known = bool(found) or (await self._resolve(tx, addr, now))[0] is not None
-                if known:
-                    raise BoardError("not_member", f"'{_label(addr)}' is not a board member")
-                raise BoardError("unknown_address", f"no live session matches '{_label(addr)}'")
-            member = active[0]
+            member = await self._member_by_address(tx, board, addr, now)
             if member["session_uuid"] == caller.session_uuid or member["id"] in seen:
                 continue
             seen.add(member["id"])
@@ -1486,6 +1561,7 @@ class BoardEngine:
                 "seq": row["post_seq"],
                 "slug": row["slug"],
                 "member_id": target.member_id,
+                "session_uuid": target.session_uuid,
                 "address": target.address.model_dump(),
                 "line": target.line,
                 "delivery_key": target.delivery_key,
@@ -1585,11 +1661,10 @@ class BoardEngine:
             await self._active_member(tx, board, c.session_uuid)
             is_self = target.name == c.session_name and target.ref in (None, c.session_ref)
             if is_self:
-                new_uuid: str | None = c.session_uuid
+                new_uuid: str = c.session_uuid
             else:
-                new_uuid, _ = await self._resolve(tx, target, now)
-            if new_uuid is None:
-                raise BoardError("unknown_address", f"no live session matches '{_label(target)}'")
+                # Among this board's members only (not the global newest claim).
+                new_uuid = (await self._member_by_address(tx, board, target, now))["session_uuid"]
             if new_uuid == board["owner_uuid"]:
                 raise BoardError("already_owner", "that session already owns the board")
             new_member = await self._member(tx, board["id"], new_uuid)

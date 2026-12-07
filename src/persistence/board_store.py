@@ -133,6 +133,17 @@ def as_datetime(value: Any) -> datetime | None:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
+def sqlite_ts(value: Any) -> str | None:
+    """A timestamp in the one text form SQLite board rows are written in.
+
+    UTC with microseconds, as SqliteBoardTx binds datetimes: text comparison of
+    two values in this form orders them by instant. Legacy values (no
+    fractional part, other offsets) do not, so migrations normalise them.
+    """
+    parsed = as_datetime(value)
+    return parsed.astimezone(UTC).isoformat(timespec="microseconds") if parsed else None
+
+
 def as_iso(value: Any) -> str | None:
     parsed = as_datetime(value)
     return parsed.isoformat() if parsed else None
@@ -169,6 +180,13 @@ class BoardTx:
         """Run a statement and return the affected row count."""
         raise NotImplementedError
 
+    async def lock_names(self, names: Any) -> None:
+        """Serialise this tx with others touching the same session names.
+
+        No-op on SQLite (BEGIN IMMEDIATE already serialises every writer).
+        """
+        return None
+
 
 class PgBoardTx(BoardTx):
     # OF m: the member select LEFT JOINs board_sessions, and PG refuses to lock
@@ -193,13 +211,25 @@ class PgBoardTx(BoardTx):
         tail = str(status).rsplit(" ", 1)[-1]
         return int(tail) if tail.isdigit() else 0
 
+    async def lock_names(self, names: Any) -> None:
+        """Transaction-scoped advisory lock per name, in sorted order.
+
+        Register (claim, then match unresolved invites) and invite (resolve the
+        name, then insert an unresolved invite) each read what the other writes;
+        under READ COMMITTED both could miss the other's uncommitted row. Holding
+        the name lock across both steps serialises them.
+        """
+        for name in sorted({str(n) for n in names}):
+            await self._conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('board_session_name'), hashtext($1))",
+                name,
+            )
+
 
 class SqliteBoardTx(BoardTx):
     @staticmethod
     def _args(args: tuple[Any, ...]) -> tuple[Any, ...]:
-        return tuple(
-            a.isoformat(timespec="microseconds") if isinstance(a, datetime) else a for a in args
-        )
+        return tuple(sqlite_ts(a) if isinstance(a, datetime) else a for a in args)
 
     async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
         cursor = await self._conn.execute(sql, self._args(args))

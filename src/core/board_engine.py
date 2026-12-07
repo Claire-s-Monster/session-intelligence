@@ -709,9 +709,11 @@ class BoardEngine:
             resolved: list[str] = []
             candidates = await tx.fetch(sql + " ORDER BY m.board_id, m.id", *args)
             # Boards where an older uuid with this name (no conflicting stored
-            # ref, older name claim) still holds a member row: a /clear or restart
-            # gave this session a new uuid, so take those rows over, as board_join
-            # does. Re-checked per board under the locks (_superseded).
+            # ref, older name claim) still holds a non-owner member row: a /clear
+            # or restart gave this session a new uuid, so take those rows over.
+            # Owner rows are never moved here (only an explicit board_join or
+            # board_transfer_owner moves ownership). Re-checked per board under
+            # the locks (_superseded).
             stale: list[dict[str, Any]] = []
             clause = await self._supersede_clause(tx, c)
             if clause is not None:
@@ -719,7 +721,7 @@ class BoardEngine:
                     "SELECT DISTINCT m.board_id, b.slug FROM board_members m "
                     "JOIN board_boards b ON b.id = m.board_id "
                     "JOIN board_sessions s ON s.session_uuid = m.session_uuid "
-                    "WHERE m.session_uuid <> ? AND s.session_name = ?"
+                    "WHERE m.session_uuid <> ? AND s.session_name = ? AND m.role <> 'owner'"
                     + clause[0]
                     + " ORDER BY m.board_id",
                     c.session_uuid,
@@ -935,7 +937,9 @@ class BoardEngine:
             if member is None or member["role"] != "owner":
                 # A restarted session takes over its old row (same id, cursor, pushes),
                 # including the owner row after a /clear.
-                rebound = await self._rebind_superseded(tx, board["id"], c, member)
+                rebound = await self._rebind_superseded(
+                    tx, board["id"], c, member, include_owner=True
+                )
                 if rebound is not None:
                     member = rebound
             if member is not None and member["role"] == "invited":
@@ -1029,12 +1033,16 @@ class BoardEngine:
         board_id: int,
         caller: BoardCaller,
         own: dict[str, Any] | None,
+        *,
+        include_owner: bool = False,
     ) -> dict[str, Any] | None:
         """Move a superseded row to the caller, keeping its member id.
 
-        The owner row is preferred (a /clear'd owner keeps its board: same
-        name/ref, so this is a rebind, not a transfer; board_boards.owner_uuid
-        follows), then a member row, then an invite. The caller's own row
+        With include_owner (board_join only: an explicit reclaim of a /clear'd
+        owner's board) the owner row is preferred and board_boards.owner_uuid
+        follows; board_register never passes it, so it never moves ownership
+        (a --continue fork inheriting the owner's name+ref must not take the
+        board). Otherwise a member row, then an invite. The caller's own row
         (`own`) is removed first, so the old row's id, read cursor and pending
         pushes carry over. An own owner/member row is only replaced to take over
         a superseded owner row. Returns the caller's member row, or None when
@@ -1042,7 +1050,7 @@ class BoardEngine:
         """
         if own is not None and own["role"] == "owner":
             return None
-        old = await self._superseded(tx, board_id, caller, include_owner=True)
+        old = await self._superseded(tx, board_id, caller, include_owner=include_owner)
         owner_row = next((r for r in old if r["role"] == "owner"), None)
         if not old or (owner_row is None and own is not None and own["role"] == "member"):
             return None

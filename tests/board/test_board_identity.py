@@ -161,7 +161,7 @@ async def test_register_after_clear_restores_membership(board, db, clock):
     assert read["status"] == "success"
 
 
-async def test_owner_register_after_clear_keeps_the_board(board, db, clock):
+async def test_owner_join_after_clear_keeps_the_board(board, db, clock):
     owner = make_caller("config", ref="c0nf19")
     peer = make_caller("peer", ref="p1")
     await board.board_register(caller=peer)
@@ -171,8 +171,11 @@ async def test_owner_register_after_clear_keeps_the_board(board, db, clock):
     clock.advance(minutes=1)
 
     cleared = {**owner, "session_uuid": make_caller("x")["session_uuid"]}
+    # register never moves ownership; the explicit join reclaims the board
     out = await board.board_register(caller=cleared)
-    assert out["rebound"] == ["cfg"]
+    assert out["rebound"] == [] and out["merged"] == []
+    assert await _owner_uuid(db, "cfg") == owner["session_uuid"]
+    assert (await board.board_join(caller=cleared, slug="cfg"))["status"] == "success"
     assert await _member_ids(db, cleared) == [old_id]
     (b,) = await rows(db, "SELECT owner_uuid FROM board_boards WHERE slug = ?", "cfg")
     assert b["owner_uuid"] == cleared["session_uuid"]
@@ -270,9 +273,9 @@ async def test_caller_without_any_ref_only_rebinds_null_ref_rows(board, db, cloc
     await open_board(board, owner, "cfg")
     clock.advance(minutes=1)
     nameless = make_caller("config")
-    out = await board.board_register(caller=nameless)
-    assert out["rebound"] == []
+    assert (await board.board_join(caller=nameless, slug="cfg"))["status"] == "success"
     assert await _owner_uuid(db, "cfg") == owner["session_uuid"]
+    assert len(await _member_ids_or_none(db, owner)) == 1
 
     plain = make_caller("plain")
     await open_board(board, make_caller("o2"), "p", [{"name": "plain"}], mode="later")
@@ -306,11 +309,12 @@ async def test_older_claim_never_replaces_a_newer_owner(board, db, clock):
     # the owner re-asserts the name at t+2 ...
     clock.advance(minutes=2)
     assert (await board.board_register(caller=owner))["status"] == "success"
-    # ... and `late`, stamped at t+1, gets the lock afterwards
+    # ... and `late`, stamped at t+1, gets the lock afterwards (join is the
+    # only path that may rebind an owner row)
     clock.advance(minutes=-1)
-    out = await board.board_register(caller=late)
-    assert out["rebound"] == []
+    assert (await board.board_join(caller=late, slug="cfg"))["status"] == "success"
     assert await _owner_uuid(db, "cfg") == owner["session_uuid"]
+    assert len(await _member_ids_or_none(db, owner)) == 1
 
 
 async def test_migrated_null_claims_are_backfilled_once_not_revived(tmp_path, clock):
@@ -460,23 +464,52 @@ async def test_merged_stale_rows_keep_the_furthest_cursor_and_are_reported(board
     assert kept["last_read_seq"] == cursor["last_read_seq"]
 
 
-async def test_continue_with_inherited_name_takes_the_board(board, db, clock):
-    """HIGH2 pending decision: documents CURRENT behaviour, not a ruling.
+async def test_continue_with_inherited_name_does_not_take_the_board(board, db, clock):
+    """HIGH2 (decided: rebind members only): register never moves ownership.
 
-    A `--continue` session that first registers with the live owner's inherited
-    name+ref (newer claim, same ref) takes the owner row, and its later rename
-    leaves ownership on the new uuid.
+    A `--continue` fork that first registers with the live owner's inherited
+    name+ref (newer claim, same ref) leaves the owner row and owner_uuid alone,
+    and after its rename the original owner still holds the board.
     """
     owner = make_caller("market-connector", ref="bcc93f")
     await open_board(board, owner, "mc")
+    (owner_row,) = await _member_ids(db, owner)
     clock.advance(minutes=1)
     pilot = {**owner, "session_uuid": make_caller("x")["session_uuid"]}
     out = await board.board_register(caller=pilot)
-    assert out["rebound"] == ["mc"]  # HIGH2 pending decision
+    assert out["rebound"] == [] and out["merged"] == []
     clock.advance(minutes=1)
     renamed = {"session_uuid": pilot["session_uuid"], "session_name": "pilot-market-connector"}
     await board.board_register(caller=renamed)
-    assert await _owner_uuid(db, "mc") == pilot["session_uuid"]  # HIGH2 pending decision
+    assert await _owner_uuid(db, "mc") == owner["session_uuid"]
+    assert await _member_ids(db, owner) == [owner_row]
+    assert await _member_ids_or_none(db, pilot) == []
+    assert (await post(board, owner, slug="mc", kind="decided", summary="ok"))["status"] == (
+        "success"
+    )
+
+
+async def test_register_rebinds_member_rows_but_leaves_the_owner_row(board, db, clock):
+    """HIGH2: owner of one board, member of another; register moves only the member row."""
+    me = make_caller("config", ref="c0nf19")
+    await open_board(board, me, "mine")
+    await open_board(board, make_caller("other"), "theirs", [{"name": "config"}], mode="later")
+    assert (await board.board_join(caller=me, slug="theirs"))["status"] == "success"
+    (owner_row,) = await rows(
+        db,
+        "SELECT m.id FROM board_members m JOIN board_boards b ON b.id = m.board_id "
+        "WHERE b.slug = 'mine' AND m.session_uuid = ?",
+        me["session_uuid"],
+    )
+    clock.advance(minutes=1)
+    cleared = {**me, "session_uuid": make_caller("x")["session_uuid"]}
+    out = await board.board_register(caller=cleared)
+    assert out["rebound"] == ["theirs"]
+    assert await _owner_uuid(db, "mine") == me["session_uuid"]
+    still = await rows(
+        db, "SELECT session_uuid, role FROM board_members WHERE id = ?", owner_row["id"]
+    )
+    assert still == [{"session_uuid": me["session_uuid"], "role": "owner"}]
 
 
 async def test_register_rebinds_a_row_whose_old_ref_was_null(board, db, clock):

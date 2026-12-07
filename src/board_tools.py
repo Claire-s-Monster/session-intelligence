@@ -93,8 +93,9 @@ def build_board_registry(
         "restore membership after /clear or a restart. A member row held by an older uuid "
         "with the same name is rebound to this uuid (member id, read cursor and pending "
         "pushes kept) when this uuid's stored ref does not conflict (both null, equal, or "
-        "the old one null) and its name claim is strictly newer. An owner row is rebound "
-        "too and the board's owner follows (same name/ref, so not a transfer). Returns "
+        "the old one null) and its name claim is strictly newer. Never moves an owner row "
+        "or the board's owner: a /clear'd owner reclaims its board with board_join on that "
+        "slug (or board_transfer_owner). Returns "
         "{session_uuid, resolved: [slugs whose invites resolved], rebound: [slugs whose "
         "rows were rebound], merged: [slugs where old rows were folded into this uuid's "
         "existing row, furthest read cursor kept]}. " + _ERRORS,
@@ -142,8 +143,10 @@ def build_board_registry(
         wrap,
         engine.board_join,
         "Round-table board: join an open board (accepts an invite or joins fresh). A row "
-        "(owner included) held by an older uuid with your name and no conflicting ref is "
-        "rebound to you, as board_register does. Returns unread posts like board_read.",
+        "held by an older uuid with your name is rebound to you when your stored ref does "
+        "not conflict and your name claim is strictly newer. This is the only call that "
+        "rebinds an OWNER row (a /clear'd owner reclaiming its board; the board's owner "
+        "follows); board_register never does. Returns unread posts like board_read.",
         {**caller, "slug": SLUG_SCHEMA},
         ["caller", "slug"],
         [{"caller": _CALLER_EX, "slug": "hb-compat-event-api"}],

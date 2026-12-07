@@ -93,7 +93,8 @@ def build_board_registry(
         engine.board_open,
         "Round-table board: open a board about one interface or contract and invite sessions. "
         f"contract <= {SUMMARY_MAX_CHARS} chars (rejected, never truncated). Returns "
-        "{board_id, seq, push_to[{address, member_id, line}]}; push_to only when mode=now.",
+        "{board_id, seq, push_to[{address, member_id, line}]}; the invitees are pushed only when "
+        "mode=now (the push_to of board_open and board_invite is about invites only).",
         {
             **caller,
             "slug": {"type": "string", "description": "Unique slug, e.g. hb-compat-event-api"},
@@ -135,7 +136,8 @@ def build_board_registry(
     r["board_leave"] = _tool(
         wrap,
         engine.board_leave,
-        "Round-table board: leave a board. The owner gets owner_must_transfer.",
+        "Round-table board: leave a board; pushes still pending for you are cancelled. "
+        "The owner gets owner_must_transfer.",
         {**caller, "slug": SLUG_SCHEMA},
         ["caller", "slug"],
         [{"caller": _CALLER_EX, "slug": "hb-compat-event-api"}],
@@ -145,9 +147,25 @@ def build_board_registry(
         engine.board_post,
         "Round-table board: post to a board you are a member of. kind update|blocked|decided|"
         "handoff (decided is owner-only). summary <= "
-        f"{SUMMARY_MAX_CHARS} chars (rejected, never truncated). Returns {{seq, push_to[], "
-        "coalesced_count}}; send each push_to line with SendMessage, then board_mark_pushed. "
-        "A repeat with the same idempotency_key returns the original post and pushes nothing new.",
+        f"{SUMMARY_MAX_CHARS} chars (rejected, never truncated). kind=handoff REQUIRES `to` "
+        "(1-10 {name, ref?} members of this board, resolved like invitees; the author is "
+        "dropped; errors unknown_address, ambiguous_address, not_member, invalid_params); "
+        "`to` on any other kind is invalid_params. Every kind pushes to all owner/member "
+        "rows except the author (needs_user too), and invite(mode=now) to the invitees. "
+        "Urgent pushes go out immediately: decided, close, and handoff to its `to` "
+        "addressees (their line starts 'ACTION FOR YOU: ' and push_to[].addressed is true). "
+        "Everything else is normal: if that member was pushed within 15 min it is queued, "
+        "left out of push_to and bundled into their next push as a suffix "
+        "'(+N queued: seq a, b; /board read <slug>)'. Queued pushes the author never sent "
+        "are promoted by board_owed once the window ends, and fall back to the digest "
+        "after 30 min. Returns {seq, push_to[{address, member_id, line, addressed?, "
+        "delivery_key}], coalesced_count (= queued)}; send each push_to line with "
+        "SendMessage, then board_mark_pushed. delivery_key is stable per delivery, so a "
+        "repeated send can be dropped. Each hand-out leases its deliveries for 10 min. "
+        "seq is global across boards, not per board. A repeat with the same "
+        "idempotency_key returns the original post (checked before `to` is re-resolved), "
+        "creates no pushes, and lists only deliveries whose lease has ended "
+        "(leased_count = those still held by an earlier hand-out).",
         {
             **caller,
             "slug": SLUG_SCHEMA,
@@ -167,6 +185,16 @@ def build_board_registry(
                 },
             },
             "idempotency_key": {"type": "string"},
+            "to": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 10,
+                "items": ADDRESS_SCHEMA,
+                "description": (
+                    "Required for kind=handoff, forbidden otherwise: the addressed members "
+                    "of this board, as {name, ref?} (ref only to disambiguate)"
+                ),
+            },
         },
         ["caller", "slug", "kind", "summary"],
         [
@@ -198,7 +226,8 @@ def build_board_registry(
         wrap,
         engine.board_owed,
         "Round-table board: your own pushes still owed after 10 minutes, as "
-        "[{seq, slug, member_id, address, line}].",
+        "[{seq, slug, member_id, address, line, delivery_key}]. Each listed delivery is "
+        "leased to this call for 10 min, so a repeat call does not list it again.",
         caller,
         ["caller"],
         [{"caller": _CALLER_EX}],
@@ -254,7 +283,9 @@ def build_board_registry(
         wrap,
         engine.board_transfer_owner,
         "Round-table board: the owner hands the board to a member, or a member claims it "
-        "when the owner is gone (3 days unseen or last push failed). Writes a handoff post.",
+        "when the owner is gone (3 days unseen or last push failed). Writes a handoff post "
+        "addressed to the incoming owner (unless they are the caller) and returns "
+        "{owner, seq, push_to, coalesced_count}; send push_to like board_post's.",
         {**caller, "slug": SLUG_SCHEMA, "new_owner": ADDRESS_SCHEMA},
         ["caller", "slug", "new_owner"],
         [{"caller": _CALLER_EX, "slug": "hb-compat-event-api", "new_owner": {"name": "event-bus"}}],

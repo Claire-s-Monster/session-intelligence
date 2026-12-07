@@ -90,9 +90,10 @@ def build_board_registry(
         wrap,
         engine.board_register,
         "Round-table board: register this session's name/ref, resolve pending invites and "
-        "restore membership after /clear or a restart. A non-owner member row held by an "
-        "older uuid with the same name is rebound to this uuid (member id, read cursor and "
-        "pending pushes kept) unless both carry different non-null refs. Returns "
+        "restore membership after /clear or a restart. A member row held by an older uuid "
+        "with the same name is rebound to this uuid (member id, read cursor and pending "
+        "pushes kept) unless both carry different non-null refs. An owner row is rebound "
+        "too and the board's owner follows (same name/ref, so not a transfer). Returns "
         "{session_uuid, resolved: [slugs whose invites resolved], rebound: [slugs whose "
         "rows were rebound]}. " + _ERRORS,
         caller,
@@ -138,8 +139,9 @@ def build_board_registry(
     r["board_join"] = _tool(
         wrap,
         engine.board_join,
-        "Round-table board: join an open board (accepts an invite or joins fresh). "
-        "Returns unread posts like board_read.",
+        "Round-table board: join an open board (accepts an invite or joins fresh). A row "
+        "(owner included) held by an older uuid with your name and no conflicting ref is "
+        "rebound to you, as board_register does. Returns unread posts like board_read.",
         {**caller, "slug": SLUG_SCHEMA},
         ["caller", "slug"],
         [{"caller": _CALLER_EX, "slug": "hb-compat-event-api"}],

@@ -158,6 +158,61 @@ async def test_register_after_clear_restores_membership(board, db, clock):
     assert read["status"] == "success"
 
 
+async def test_owner_register_after_clear_keeps_the_board(board, db, clock):
+    owner = make_caller("config", ref="c0nf19")
+    peer = make_caller("peer", ref="p1")
+    await board.board_register(caller=peer)
+    await open_board(board, owner, "cfg", [{"name": "peer"}], mode="later")
+    assert (await board.board_join(caller=peer, slug="cfg"))["status"] == "success"
+    (old_id,) = await _member_ids(db, owner)
+    clock.advance(minutes=1)
+
+    cleared = {**owner, "session_uuid": make_caller("x")["session_uuid"]}
+    out = await board.board_register(caller=cleared)
+    assert out["rebound"] == ["cfg"]
+    assert await _member_ids(db, cleared) == [old_id]
+    (b,) = await rows(db, "SELECT owner_uuid FROM board_boards WHERE slug = ?", "cfg")
+    assert b["owner_uuid"] == cleared["session_uuid"]
+    role = await rows(db, "SELECT role FROM board_members WHERE id = ?", old_id)
+    assert role == [{"role": "owner"}]
+
+    decided = await post(board, cleared, slug="cfg", kind="decided", summary="agreed")
+    assert decided["status"] == "success", decided
+    # the old uuid lost the board; the peer still cannot decide
+    assert (await post(board, owner, slug="cfg", kind="update"))["code"] == "not_member"
+    assert (await post(board, peer, slug="cfg", kind="decided"))["code"] == "not_owner"
+    closed = await board.board_close(caller=cleared, slug="cfg", summary="done")
+    assert closed["status"] == "success", closed
+
+
+async def test_owner_join_after_clear_rebinds_the_owner_row(board, db, clock):
+    owner = make_caller("config", ref="c0nf19")
+    await open_board(board, owner, "cfg")
+    (old_id,) = await _member_ids(db, owner)
+    clock.advance(minutes=1)
+    cleared = {**owner, "session_uuid": make_caller("x")["session_uuid"]}
+    assert (await board.board_join(caller=cleared, slug="cfg"))["status"] == "success"
+    assert await _member_ids(db, cleared) == [old_id]
+    decided = await post(board, cleared, slug="cfg", kind="decided", summary="ok")
+    assert decided["status"] == "success", decided
+
+
+async def test_owner_row_is_never_rebound_across_different_refs(board, db, clock):
+    owner = make_caller("config", ref="aaaaaa")
+    await open_board(board, owner, "cfg")
+    clock.advance(minutes=1)
+    other = make_caller("config", ref="bbbbbb")
+    out = await board.board_register(caller=other)
+    assert out["rebound"] == []
+    (b,) = await rows(db, "SELECT owner_uuid FROM board_boards WHERE slug = ?", "cfg")
+    assert b["owner_uuid"] == owner["session_uuid"]
+    joined = await board.board_join(caller=other, slug="cfg")
+    assert joined["status"] == "success"
+    (b,) = await rows(db, "SELECT owner_uuid FROM board_boards WHERE slug = ?", "cfg")
+    assert b["owner_uuid"] == owner["session_uuid"]
+    assert (await post(board, other, slug="cfg", kind="decided"))["code"] == "not_owner"
+
+
 async def test_register_never_rebinds_across_different_refs(board, db, clock):
     owner = make_caller("owner")
     first = make_caller("twin", ref="aaaaaa")

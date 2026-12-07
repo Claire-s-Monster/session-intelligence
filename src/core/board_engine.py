@@ -707,7 +707,7 @@ class BoardEngine:
                 "SELECT DISTINCT m.board_id, b.slug FROM board_members m "
                 "JOIN board_boards b ON b.id = m.board_id "
                 "JOIN board_sessions s ON s.session_uuid = m.session_uuid "
-                "WHERE m.role <> 'owner' AND m.session_uuid <> ? AND s.session_name = ?"
+                "WHERE m.session_uuid <> ? AND s.session_name = ?"
             )
             stale_args: list[Any] = [c.session_uuid, c.session_name]
             if c.session_ref:
@@ -722,9 +722,8 @@ class BoardEngine:
             rebound: list[str] = []
             for row in stale:
                 own = await self._member(tx, row["board_id"], c.session_uuid, lock=True)
-                if own is None or own["role"] == "invited":
-                    if await self._rebind_superseded(tx, row["board_id"], c, own) is not None:
-                        rebound.append(row["slug"])
+                if await self._rebind_superseded(tx, row["board_id"], c, own) is not None:
+                    rebound.append(row["slug"])
                 await self._drop_superseded(tx, row["board_id"], c)
             for row in candidates:
                 locked = await tx.fetchrow(
@@ -910,8 +909,9 @@ class BoardEngine:
             board = await self._board(tx, slug, lock=True)
             self._open(board)
             member = await self._member(tx, board["id"], c.session_uuid)
-            if member is None or member["role"] == "invited":
-                # A restarted session takes over its old row (same id, cursor, pushes).
+            if member is None or member["role"] != "owner":
+                # A restarted session takes over its old row (same id, cursor, pushes),
+                # including the owner row after a /clear.
                 rebound = await self._rebind_superseded(tx, board["id"], c, member)
                 if rebound is not None:
                     member = rebound
@@ -937,18 +937,22 @@ class BoardEngine:
         return result | {"status": "success"}
 
     async def _superseded(
-        self, tx: BoardTx, board_id: int, caller: BoardCaller
+        self, tx: BoardTx, board_id: int, caller: BoardCaller, *, include_owner: bool = False
     ) -> list[dict[str, Any]]:
-        """Other non-owner rows this caller verifiably replaces, row-locked on PG.
+        """Other rows this caller verifiably replaces, row-locked on PG.
 
         A replacement has the caller's name and no conflicting ref: when both
         sessions carry a ref and the refs differ they are two live sessions
-        sharing a name, and the other one is never touched.
+        sharing a name, and the other one is never touched. The owner row is
+        only returned with include_owner (rebind): _drop_superseded deletes what
+        this returns, and deleting the owner row would orphan the board.
         """
         sql = _MEMBER_SELECT + (
-            "WHERE m.board_id = ? AND m.role <> 'owner' AND m.session_uuid IS NOT NULL "
+            "WHERE m.board_id = ? AND m.session_uuid IS NOT NULL "
             "AND m.session_uuid <> ? AND s.session_name = ?"
         )
+        if not include_owner:
+            sql += " AND m.role <> 'owner'"
         args: list[Any] = [board_id, caller.session_uuid, caller.session_name]
         if caller.session_ref:
             sql += " AND (s.session_ref IS NULL OR s.session_ref = ?)"
@@ -964,14 +968,21 @@ class BoardEngine:
     ) -> dict[str, Any] | None:
         """Move a superseded row to the caller, keeping its member id.
 
-        The caller's own row (`own`, at most an invite) is removed first, so the
-        old row's id, read cursor and pending pushes carry over. Returns the
-        caller's member row, or None when nothing is superseded.
+        The owner row is preferred (a /clear'd owner keeps its board: same
+        name/ref, so this is a rebind, not a transfer; board_boards.owner_uuid
+        follows), then a member row, then an invite. The caller's own row
+        (`own`) is removed first, so the old row's id, read cursor and pending
+        pushes carry over. An own owner/member row is only replaced to take over
+        a superseded owner row. Returns the caller's member row, or None when
+        nothing was rebound.
         """
-        old = await self._superseded(tx, board_id, caller)
-        if not old:
+        if own is not None and own["role"] == "owner":
             return None
-        keep = next((r for r in old if r["role"] == "member"), old[0])
+        old = await self._superseded(tx, board_id, caller, include_owner=True)
+        owner_row = next((r for r in old if r["role"] == "owner"), None)
+        if not old or (owner_row is None and own is not None and own["role"] == "member"):
+            return None
+        keep = owner_row or next((r for r in old if r["role"] == "member"), old[0])
         if own is not None:
             await self._remove_member(tx, own["id"])
         await tx.execute(
@@ -979,6 +990,13 @@ class BoardEngine:
             caller.session_uuid,
             keep["id"],
         )
+        if owner_row is not None:
+            await tx.execute(
+                "UPDATE board_boards SET owner_uuid = ? WHERE id = ? AND owner_uuid = ?",
+                caller.session_uuid,
+                board_id,
+                owner_row["session_uuid"],
+            )
         return await self._member(tx, board_id, caller.session_uuid)
 
     async def _drop_superseded(self, tx: BoardTx, board_id: int, caller: BoardCaller) -> None:

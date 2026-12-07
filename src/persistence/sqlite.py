@@ -557,6 +557,18 @@ class SQLiteBackend(BaseDatabaseBackend):
                     if "duplicate column" not in str(e).lower():
                         raise
 
+        # Board: handoff addressees and push bundling columns for older databases.
+        for _table, _col, _type in (
+            ("board_posts", "to_addresses", "TEXT"),
+            ("board_pushes", "bundled_into", "INTEGER"),
+        ):
+            _cursor = await self._connection.execute(f"PRAGMA table_info({_table})")
+            _existing = {row[1] for row in await _cursor.fetchall()}
+            await _cursor.close()
+            if _col not in _existing:
+                await self._connection.execute(f"ALTER TABLE {_table} ADD COLUMN {_col} {_type}")  # noqa: S608
+                await self._connection.commit()
+
         self._is_connected = True
         logger.info(f"SQLite database initialized: {self.db_path}")
 

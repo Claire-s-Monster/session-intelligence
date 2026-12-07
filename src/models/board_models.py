@@ -9,7 +9,10 @@ from pydantic import BaseModel, ConfigDict, Field
 from .session_models import SUMMARY_MAX_CHARS
 
 BOARD_POST_KINDS = ("update", "blocked", "decided", "handoff")
-PUSHING_KINDS = frozenset({"blocked", "decided", "invite", "close"})
+PUSHING_KINDS = frozenset({"update", "blocked", "decided", "handoff", "invite", "close"})
+# Pushed immediately, ignoring the 15-minute window (handoff only for its addressees).
+URGENT_KINDS = frozenset({"decided", "close"})
+MAX_TO_ADDRESSES = 10
 
 BoardMode = Literal["now", "later"]
 RefType = Literal["commit", "pr", "path", "url"]
@@ -48,6 +51,7 @@ class PushTarget(BaseModel):
     address: BoardAddress
     member_id: int
     line: str
+    addressed: bool | None = None
 
 
 class PostResult(BaseModel):
@@ -73,6 +77,7 @@ class PostView(BaseModel):
     what_changed: str | None = None
     needs_user: bool = False
     refs: list[dict[str, Any]] = Field(default_factory=list)
+    to: list[dict[str, Any]] | None = None
     created_at: str
 
 

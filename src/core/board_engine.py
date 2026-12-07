@@ -19,7 +19,9 @@ from pydantic import ValidationError
 
 from models.board_models import (
     BOARD_POST_KINDS,
+    MAX_TO_ADDRESSES,
     PUSHING_KINDS,
+    URGENT_KINDS,
     BoardAddress,
     BoardCaller,
     BoardRef,
@@ -36,6 +38,7 @@ from persistence.board_store import BoardTx, as_datetime, as_iso
 logger = logging.getLogger(__name__)
 
 PUSH_THROTTLE = timedelta(minutes=15)
+ACTION_PREFIX = "ACTION FOR YOU: "
 OWED_TO_DIGEST = timedelta(minutes=30)
 OWED_VISIBLE_AFTER = timedelta(minutes=10)
 OWNER_GONE_AFTER = timedelta(days=3)
@@ -59,7 +62,7 @@ _MEMBER_SELECT = (
 
 _PUSH_ROWS_SELECT = (
     "SELECT pu.id AS push_id, pu.post_seq, pu.member_id, pu.created_at AS pushed_at, "
-    "po.kind, po.summary, b.slug, b.contract, po.board_id, "
+    "po.kind, po.summary, po.to_addresses, b.slug, b.contract, po.board_id, "
     "m.session_uuid AS member_uuid, m.last_read_seq, "
     "COALESCE(s.session_name, m.invite_name) AS name, "
     "COALESCE(s.session_ref, m.invite_ref) AS ref "
@@ -157,6 +160,19 @@ def _addresses(raw: Any) -> list[BoardAddress]:
     return [BoardAddress.model_validate(item) for item in raw]
 
 
+def _to_addresses(kind: str, raw: Any) -> list[BoardAddress] | None:
+    """Validate the handoff `to` list shape; None for every other kind."""
+    if kind != "handoff":
+        if raw is not None:
+            raise BoardError("invalid_params", "to is only allowed on kind=handoff")
+        return None
+    if not isinstance(raw, list) or not raw:
+        raise BoardError("invalid_params", "handoff requires to: a list of {name, ref?}")
+    if len(raw) > MAX_TO_ADDRESSES:
+        raise BoardError("invalid_params", f"to may name at most {MAX_TO_ADDRESSES} sessions")
+    return _addresses(raw)
+
+
 def _refs(raw: Any) -> list[dict[str, Any]]:
     if raw is None:
         return []
@@ -207,6 +223,10 @@ def _push_line(slug: str, contract: str, kind: str, summary: str, unread: int) -
     return f"{line} (+{unread} unread)" if unread > 0 else line
 
 
+def _queued_suffix(slug: str, seqs: list[int]) -> str:
+    return f" (+{len(seqs)} queued: seq {', '.join(str(s) for s in seqs)}; /board read {slug})"
+
+
 def _json_list(value: Any) -> list[dict[str, Any]]:
     if isinstance(value, str):
         try:
@@ -254,10 +274,15 @@ class BoardEngine:
         )
 
     async def _sweep(self, tx: BoardTx, now: datetime) -> None:
-        """Lazy sweep: owed pushes older than 30 min fall back to the digest."""
+        """Lazy sweep: owed or queued pushes older than 30 min fall back to the digest."""
         await tx.execute(
-            "UPDATE board_pushes SET state = 'digest' WHERE state = 'owed' AND created_at < ?",
+            "UPDATE board_pushes SET state = 'digest' "
+            "WHERE state IN ('owed', 'queued') AND created_at < ?",
             now - OWED_TO_DIGEST,
+        )
+        await tx.execute(
+            "UPDATE board_pushes SET state = 'digest' WHERE state = 'bundled' AND bundled_into IN "
+            "(SELECT id FROM board_pushes WHERE state = 'digest')"
         )
 
     async def _begin(self, tx: BoardTx, caller: BoardCaller, now: datetime) -> None:
@@ -356,8 +381,23 @@ class BoardEngine:
                     tx, row["board_id"], row["last_read_seq"], row["post_seq"], row["member_uuid"]
                 )
             line = _push_line(row["slug"], row["contract"], row["kind"], row["summary"], unread)
+            addressed: bool | None = None
+            if row["kind"] == "handoff":
+                to_list = _json_list(row["to_addresses"])
+                addressed = any(a.get("member_id") == row["member_id"] for a in to_list)
+                if addressed:
+                    line = ACTION_PREFIX + line
+            bundled = await tx.fetch(
+                "SELECT post_seq FROM board_pushes WHERE bundled_into = ? ORDER BY post_seq",
+                row["push_id"],
+            )
+            if bundled:
+                line += _queued_suffix(row["slug"], [int(b["post_seq"]) for b in bundled])
             target = PushTarget(
-                address=_address(row["name"], row["ref"]), member_id=row["member_id"], line=line
+                address=_address(row["name"], row["ref"]),
+                member_id=row["member_id"],
+                line=line,
+                addressed=addressed,
             )
             out.append((row, target))
         return out
@@ -399,6 +439,7 @@ class BoardEngine:
         idempotency_key: str | None,
         now: datetime,
         invite_member_ids: list[int] | None = None,
+        to: list[dict[str, Any]] | None = None,
     ) -> PostResult:
         """Insert a post and apply the push transition table in the same tx.
 
@@ -410,8 +451,8 @@ class BoardEngine:
             await tx.fetch("SELECT id FROM board_boards WHERE id = ?" + tx.board_lock, board["id"])
         inserted = await tx.fetch(
             "INSERT INTO board_posts (board_id, author_uuid, kind, summary, what_changed, "
-            "needs_user, needs_user_resolved, refs, idempotency_key, created_at) "
-            f"VALUES (?, ?, ?, ?, ?, ?, ?, {tx.json_in}, ?, ?) "
+            "needs_user, needs_user_resolved, refs, to_addresses, idempotency_key, created_at) "
+            f"VALUES (?, ?, ?, ?, ?, ?, ?, {tx.json_in}, {tx.json_in}, ?, ?) "
             "ON CONFLICT (board_id, author_uuid, idempotency_key) DO NOTHING RETURNING seq",
             board["id"],
             author_uuid,
@@ -421,6 +462,7 @@ class BoardEngine:
             needs_user,
             False,
             json.dumps(refs),
+            json.dumps(to) if to is not None else None,
             idempotency_key,
             now,
         )
@@ -428,28 +470,41 @@ class BoardEngine:
             return await self._replay(tx, board, author_uuid, idempotency_key)
         seq = int(inserted[0]["seq"])
 
-        coalesced = 0
+        queued = 0
         cutoff = now - PUSH_THROTTLE
+        addressed_ids = {a["member_id"] for a in (to or [])}
         for member in await self._eligible(tx, board, kind, author_uuid, invite_member_ids or []):
             last = as_datetime(member["last_pushed_at"])
-            if last is None or last < cutoff:
-                state = "owed"
+            urgent = kind in URGENT_KINDS or kind == "invite" or member["id"] in addressed_ids
+            if not urgent and last is not None and last > cutoff:
+                queued += 1
                 await tx.execute(
-                    "UPDATE board_members SET last_pushed_at = ? WHERE id = ?", now, member["id"]
+                    "INSERT INTO board_pushes (post_seq, member_id, state, created_at) "
+                    "VALUES (?, ?, 'queued', ?)",
+                    seq,
+                    member["id"],
+                    now,
                 )
-            else:
-                state = "coalesced"
-                coalesced += 1
-            await tx.execute(
+                continue
+            created = await tx.fetch(
                 "INSERT INTO board_pushes (post_seq, member_id, state, created_at) "
-                "VALUES (?, ?, ?, ?)",
+                "VALUES (?, ?, 'owed', ?) RETURNING id",
                 seq,
                 member["id"],
-                state,
                 now,
             )
+            if kind != "invite":
+                await tx.execute(
+                    "UPDATE board_pushes SET state = 'bundled', bundled_into = ? "
+                    "WHERE member_id = ? AND state = 'queued'",
+                    int(created[0]["id"]),
+                    member["id"],
+                )
+            await tx.execute(
+                "UPDATE board_members SET last_pushed_at = ? WHERE id = ?", now, member["id"]
+            )
         owed = await self._push_targets(tx, "pu.post_seq = ?", (seq,))
-        return PostResult(seq=seq, push_to=[t for _, t in owed], coalesced_count=coalesced)
+        return PostResult(seq=seq, push_to=[t for _, t in owed], coalesced_count=queued)
 
     async def _replay(
         self, tx: BoardTx, board: dict[str, Any], author_uuid: str, key: str | None
@@ -467,7 +522,8 @@ class BoardEngine:
         seq = int(post["seq"])
         owed = await self._push_targets(tx, "pu.post_seq = ?", (seq,))
         row = await tx.fetchrow(
-            "SELECT COUNT(*) AS n FROM board_pushes WHERE post_seq = ? AND state = 'coalesced'",
+            "SELECT COUNT(*) AS n FROM board_pushes WHERE post_seq = ? "
+            "AND state IN ('coalesced', 'queued', 'bundled')",
             seq,
         )
         return PostResult(
@@ -509,6 +565,7 @@ class BoardEngine:
                         c.session_uuid,
                         row["id"],
                     )
+                await self._drop_superseded(tx, row["board_id"], c)
                 resolved.append(row["slug"])
         return {"status": "success", "session_uuid": c.session_uuid, "resolved": resolved}
 
@@ -687,8 +744,24 @@ class BoardEngine:
                         now,
                     )
                     member = {"id": int(created[0]["id"]), "last_read_seq": 0}
+            await self._drop_superseded(tx, board["id"], c)
             result = await self._read(tx, board, member["id"], 20)
         return result | {"status": "success"}
+
+    async def _drop_superseded(self, tx: BoardTx, board_id: int, caller: BoardCaller) -> None:
+        """Remove (as board_leave does) other non-owner rows with the caller's name.
+
+        A restarted session re-binds under the same name; the old row would
+        otherwise keep receiving pushes nobody reads.
+        """
+        await tx.execute(
+            "DELETE FROM board_members WHERE board_id = ? AND role <> 'owner' "
+            "AND session_uuid IS NOT NULL AND session_uuid <> ? AND session_uuid IN "
+            "(SELECT session_uuid FROM board_sessions WHERE session_name = ?)",
+            board_id,
+            caller.session_uuid,
+            caller.session_name,
+        )
 
     async def _claim_unresolved_invite(
         self, tx: BoardTx, board: dict[str, Any], caller: BoardCaller, now: datetime
@@ -725,7 +798,8 @@ class BoardEngine:
         limit = max(1, min(int(limit), READ_LIMIT_MAX))
         rows = await tx.fetch(
             "SELECT p.seq, p.kind, p.summary, p.what_changed, p.needs_user, p.refs, "
-            "p.created_at, COALESCE(s.session_name, SUBSTR(p.author_uuid, 1, 8)) AS author "
+            "p.to_addresses, p.created_at, "
+            "COALESCE(s.session_name, SUBSTR(p.author_uuid, 1, 8)) AS author "
             "FROM board_posts p LEFT JOIN board_sessions s ON s.session_uuid = p.author_uuid "
             "WHERE p.board_id = ? AND p.seq > ? ORDER BY p.seq LIMIT ?",
             board["id"],
@@ -750,6 +824,7 @@ class BoardEngine:
                 what_changed=r["what_changed"],
                 needs_user=bool(r["needs_user"]),
                 refs=_json_list(r["refs"]),
+                to=_json_list(r["to_addresses"]) if r["to_addresses"] is not None else None,
                 created_at=as_iso(r["created_at"]) or "",
             )
             for r in rows
@@ -801,6 +876,7 @@ class BoardEngine:
         needs_user: bool = False,
         refs: list[dict[str, Any]] | None = None,
         idempotency_key: str | None = None,
+        to: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         c = _caller(caller)
         if kind not in BOARD_POST_KINDS:
@@ -815,6 +891,7 @@ class BoardEngine:
         if (err := over_length_error("summary", summary)) is not None:
             return err
         ref_list = _refs(refs)
+        to_addrs = _to_addresses(kind, to)
         now = self.now()
         async with self._tx() as tx:
             await self._begin(tx, c, now)
@@ -823,6 +900,9 @@ class BoardEngine:
             self._open(board)
             if kind == "decided" and board["owner_uuid"] != c.session_uuid:
                 raise BoardError("not_owner", "only the board owner may post 'decided'")
+            resolved_to = None
+            if to_addrs is not None:
+                resolved_to = await self._resolve_to(tx, board, c, to_addrs, now)
             result = await self._insert_post(
                 tx,
                 board,
@@ -834,8 +914,50 @@ class BoardEngine:
                 refs=ref_list,
                 idempotency_key=idempotency_key,
                 now=now,
+                to=resolved_to,
             )
         return result.model_dump() | {"status": "success"}
+
+    async def _resolve_to(
+        self,
+        tx: BoardTx,
+        board: dict[str, Any],
+        caller: BoardCaller,
+        addrs: list[BoardAddress],
+        now: datetime,
+    ) -> list[dict[str, Any]]:
+        """Handoff addressees -> [{name, ref, member_id}]; the author is dropped silently."""
+        out: list[dict[str, Any]] = []
+        seen: set[int] = set()
+        for addr in addrs:
+            sql = _MEMBER_SELECT + (
+                "WHERE m.board_id = ? AND COALESCE(s.session_name, m.invite_name) = ?"
+            )
+            args: list[Any] = [board["id"], addr.name]
+            if addr.ref:
+                sql += " AND COALESCE(s.session_ref, m.invite_ref) = ?"
+                args.append(addr.ref)
+            found = await tx.fetch(sql + " ORDER BY m.id", *args)
+            active = [m for m in found if m["role"] in ("owner", "member")]
+            if len(active) > 1:
+                raise BoardError(
+                    "ambiguous_address",
+                    f"{len(active)} members are named '{addr.name}'; pass ref to disambiguate",
+                    name=addr.name,
+                )
+            if not active:
+                known = bool(found) or (await self._resolve(tx, addr, now))[0] is not None
+                if known:
+                    raise BoardError("not_member", f"'{_label(addr)}' is not a board member")
+                raise BoardError("unknown_address", f"no live session matches '{_label(addr)}'")
+            member = active[0]
+            if member["session_uuid"] == caller.session_uuid or member["id"] in seen:
+                continue
+            seen.add(member["id"])
+            out.append({"name": member["name"], "ref": member["ref"], "member_id": member["id"]})
+        if not out:
+            raise BoardError("invalid_params", "to must name at least one session other than you")
+        return out
 
     @_guard
     async def board_mark_pushed(
@@ -859,6 +981,7 @@ class BoardEngine:
             n_sent = n_failed = 0
             if sent_ids:
                 marks = ", ".join("?" for _ in sent_ids)
+                carriers = await self._owed_ids(tx, seq, marks, sent_ids)
                 n_sent = await tx.execute(
                     "UPDATE board_pushes SET state = 'sent', sent_at = ? "  # noqa: S608
                     f"WHERE post_seq = ? AND state = 'owed' AND member_id IN ({marks})",
@@ -866,15 +989,87 @@ class BoardEngine:
                     seq,
                     *sent_ids,
                 )
+                await self._resolve_bundled(tx, carriers, "sent", now)
             if failed_ids:
                 marks = ", ".join("?" for _ in failed_ids)
+                carriers = await self._owed_ids(tx, seq, marks, failed_ids)
                 n_failed = await tx.execute(
                     "UPDATE board_pushes SET state = 'failed' "  # noqa: S608
                     f"WHERE post_seq = ? AND state = 'owed' AND member_id IN ({marks})",
                     seq,
                     *failed_ids,
                 )
+                await self._resolve_bundled(tx, carriers, "failed", now)
         return {"status": "success", "seq": seq, "sent": n_sent, "failed": n_failed}
+
+    @staticmethod
+    async def _owed_ids(tx: BoardTx, seq: int, marks: str, members: list[int]) -> list[int]:
+        rows = await tx.fetch(
+            "SELECT id FROM board_pushes WHERE post_seq = ? AND state = 'owed' "  # noqa: S608
+            f"AND member_id IN ({marks})",
+            seq,
+            *members,
+        )
+        return [int(r["id"]) for r in rows]
+
+    @staticmethod
+    async def _resolve_bundled(tx: BoardTx, carriers: list[int], state: str, now: datetime) -> None:
+        """Queued rows bundled into a carrying push end in that push's final state."""
+        if not carriers:
+            return
+        marks = ", ".join("?" for _ in carriers)
+        await tx.execute(
+            "UPDATE board_pushes SET state = ?, sent_at = ? "  # noqa: S608
+            f"WHERE state = 'bundled' AND bundled_into IN ({marks})",
+            state,
+            now if state == "sent" else None,
+            *carriers,
+        )
+
+    async def _flush_queued(self, tx: BoardTx, author_uuid: str, now: datetime) -> list[int]:
+        """Promote queued pushes on the author's posts whose member window has ended.
+
+        Per member: the newest queued row of the author's becomes an owed push that
+        bundles the member's other queued rows. Returns the promoted push ids.
+        """
+        carriers = await tx.fetch(
+            "SELECT pu.member_id AS member_id, MAX(pu.post_seq) AS seq "
+            "FROM board_pushes pu JOIN board_posts po ON po.seq = pu.post_seq "
+            "JOIN board_members m ON m.id = pu.member_id "
+            "WHERE pu.state = 'queued' AND po.author_uuid = ? "
+            "AND (m.last_pushed_at IS NULL OR m.last_pushed_at <= ?) "
+            "GROUP BY pu.member_id ORDER BY pu.member_id",
+            author_uuid,
+            now - PUSH_THROTTLE,
+        )
+        promoted: list[int] = []
+        for c in carriers:
+            row = await tx.fetchrow(
+                "SELECT id FROM board_pushes WHERE post_seq = ? AND member_id = ?",
+                c["seq"],
+                c["member_id"],
+            )
+            if row is None:  # pragma: no cover - the aggregate saw this row
+                continue
+            took = await tx.execute(
+                "UPDATE board_pushes SET state = 'owed', created_at = ? "
+                "WHERE id = ? AND state = 'queued'",
+                now,
+                row["id"],
+            )
+            if not took:
+                continue
+            await tx.execute(
+                "UPDATE board_pushes SET state = 'bundled', bundled_into = ? "
+                "WHERE member_id = ? AND state = 'queued'",
+                row["id"],
+                c["member_id"],
+            )
+            await tx.execute(
+                "UPDATE board_members SET last_pushed_at = ? WHERE id = ?", now, c["member_id"]
+            )
+            promoted.append(int(row["id"]))
+        return promoted
 
     @_guard
     async def board_owed(self, caller: dict[str, Any]) -> dict[str, Any]:
@@ -882,10 +1077,12 @@ class BoardEngine:
         now = self.now()
         async with self._tx() as tx:
             await self._begin(tx, c, now)
+            promoted = await self._flush_queued(tx, c.session_uuid, now)
+            where = "po.author_uuid = ? AND (pu.created_at < ?"
+            if promoted:
+                where += f" OR pu.id IN ({', '.join('?' for _ in promoted)})"
             targets = await self._push_targets(
-                tx,
-                "po.author_uuid = ? AND pu.created_at < ?",
-                (c.session_uuid, now - OWED_VISIBLE_AFTER),
+                tx, where + ")", (c.session_uuid, now - OWED_VISIBLE_AFTER, *promoted)
             )
         owed = [
             {

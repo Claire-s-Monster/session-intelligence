@@ -59,6 +59,7 @@ _DDL_TEMPLATE: tuple[str, ...] = (
     "needs_user {BOOL} NOT NULL DEFAULT {FALSE}, "
     "needs_user_resolved {BOOL} NOT NULL DEFAULT {FALSE}, "
     "refs {JSON}, "
+    "to_addresses {JSON}, "
     "idempotency_key TEXT, "
     "created_at {TS} NOT NULL, "
     "UNIQUE (board_id, author_uuid, idempotency_key))",
@@ -69,7 +70,8 @@ _DDL_TEMPLATE: tuple[str, ...] = (
     "member_id BIGINT NOT NULL, "
     "state TEXT NOT NULL, "
     "created_at {TS} NOT NULL, "
-    "sent_at {TS})",
+    "sent_at {TS}, "
+    "bundled_into BIGINT)",
     "CREATE INDEX IF NOT EXISTS idx_board_pushes_member_state ON board_pushes(member_id, state)",
     "CREATE INDEX IF NOT EXISTS idx_board_pushes_state_created ON board_pushes(state, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_board_pushes_post ON board_pushes(post_seq)",

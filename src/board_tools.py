@@ -93,7 +93,8 @@ def build_board_registry(
         engine.board_open,
         "Round-table board: open a board about one interface or contract and invite sessions. "
         f"contract <= {SUMMARY_MAX_CHARS} chars (rejected, never truncated). Returns "
-        "{board_id, seq, push_to[{address, member_id, line}]}; push_to only when mode=now.",
+        "{board_id, seq, push_to[{address, member_id, line}]}; the invitees are pushed only when "
+        "mode=now (the push_to of board_open and board_invite is about invites only).",
         {
             **caller,
             "slug": {"type": "string", "description": "Unique slug, e.g. hb-compat-event-api"},
@@ -145,9 +146,21 @@ def build_board_registry(
         engine.board_post,
         "Round-table board: post to a board you are a member of. kind update|blocked|decided|"
         "handoff (decided is owner-only). summary <= "
-        f"{SUMMARY_MAX_CHARS} chars (rejected, never truncated). Returns {{seq, push_to[], "
-        "coalesced_count}}; send each push_to line with SendMessage, then board_mark_pushed. "
-        "A repeat with the same idempotency_key returns the original post and pushes nothing new.",
+        f"{SUMMARY_MAX_CHARS} chars (rejected, never truncated). kind=handoff REQUIRES `to` "
+        "(1-10 {name, ref?} members of this board, resolved like invitees; the author is "
+        "dropped; errors unknown_address, ambiguous_address, not_member, invalid_params); "
+        "`to` on any other kind is invalid_params. Every kind pushes to all owner/member "
+        "rows except the author (needs_user too), and invite(mode=now) to the invitees. "
+        "Urgent pushes go out immediately: decided, close, and handoff to its `to` "
+        "addressees (their line starts 'ACTION FOR YOU: ' and push_to[].addressed is true). "
+        "Everything else is normal: if that member was pushed within 15 min it is queued, "
+        "left out of push_to and bundled into their next push as a suffix "
+        "'(+N queued: seq a, b; /board read <slug>)'. Queued pushes the author never sent "
+        "are promoted by board_owed once the window ends, and fall back to the digest "
+        "after 30 min. Returns {seq, push_to[{address, member_id, line, addressed?}], "
+        "coalesced_count (= queued)}; send each push_to line with SendMessage, then "
+        "board_mark_pushed. seq is global across boards, not per board. A repeat with the "
+        "same idempotency_key returns the original post and pushes nothing new.",
         {
             **caller,
             "slug": SLUG_SCHEMA,
@@ -167,6 +180,16 @@ def build_board_registry(
                 },
             },
             "idempotency_key": {"type": "string"},
+            "to": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 10,
+                "items": ADDRESS_SCHEMA,
+                "description": (
+                    "Required for kind=handoff, forbidden otherwise: the addressed members "
+                    "of this board, as {name, ref?} (ref only to disambiguate)"
+                ),
+            },
         },
         ["caller", "slug", "kind", "summary"],
         [

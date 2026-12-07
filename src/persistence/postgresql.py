@@ -127,6 +127,10 @@ _MIGRATIONS = (
     # Round-table board: tables and indexes, also here so a mangled SCHEMA split
     # can never leave existing databases without them.
     *PG_BOARD_DDL,
+    # Board handoff addressees and lossless push bundling, for databases whose
+    # board tables predate these columns.
+    "ALTER TABLE board_posts ADD COLUMN IF NOT EXISTS to_addresses JSONB",
+    "ALTER TABLE board_pushes ADD COLUMN IF NOT EXISTS bundled_into BIGINT",
 )
 
 

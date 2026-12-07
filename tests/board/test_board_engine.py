@@ -236,53 +236,163 @@ async def test_seq_is_global_across_boards(board):
 # ------------------------------------------------------------------ throttle
 
 
-async def test_only_blocked_decided_invite_close_push(board, db):
+async def test_every_kind_pushes_to_all_but_the_author(board, db):
     owner, (m0, m1) = await team(board)
-    for kind in ("update", "handoff"):
-        out = await post(board, m0, kind=kind)
-        assert out["push_to"] == []
-        assert out["coalesced_count"] == 0
-    flagged = await post(board, m0, kind="update", needs_user=True)
-    assert flagged["push_to"] == []
-    assert await rows(db, "SELECT 1 AS x FROM board_pushes") == []
+    out = await post(board, m0, kind="update")
+    assert sorted(t["address"]["name"] for t in out["push_to"]) == ["member1", "owner"]
+    assert out["coalesced_count"] == 0
+    assert await push_states(db, out["seq"]) == ["owed", "owed"]
+    assert all(t["addressed"] is None for t in out["push_to"])
 
 
-async def test_push_goes_to_other_members_only_and_is_throttled(board, db, clock):
+async def test_needs_user_posts_push_too(board):
     owner, (m0, m1) = await team(board)
-    first = await post(board, m0, summary="first")
-    names = sorted(t["address"]["name"] for t in first["push_to"])
-    assert names == ["member1", "owner"]
-    assert first["coalesced_count"] == 0
-    assert await push_states(db, first["seq"]) == ["owed", "owed"]
+    out = await post(board, m0, kind="update", needs_user=True)
+    assert len(out["push_to"]) == 2
 
-    # within 15 min: coalesced, nothing to send
-    clock.advance(minutes=14)
-    second = await post(board, m0, summary="second")
-    assert second["push_to"] == []
-    assert second["coalesced_count"] == 2
-    assert await push_states(db, second["seq"]) == ["coalesced", "coalesced"]
 
-    # past 15 min since the owed row: a new push goes out
-    clock.advance(minutes=2)
-    third = await post(board, m0, summary="third")
-    assert len(third["push_to"]) == 2
+async def test_decided_inside_the_window_still_pushes_immediately(board, db, clock):
+    owner, (m0, m1) = await team(board)
+    await post(board, m0, kind="update", summary="first")
+    clock.advance(minutes=1)
+    out = await post(board, owner, kind="decided", summary="done")
+    assert sorted(t["address"]["name"] for t in out["push_to"]) == ["member0", "member1"]
+    assert await push_states(db, out["seq"]) == ["owed", "owed"]
+
+
+async def test_normal_post_inside_window_is_queued_then_bundled_into_next_push(board, db, clock):
+    owner, (m0, m1) = await team(board)
+    await post(board, m0, kind="update", summary="first")
+    clock.advance(minutes=1)
+    second = await post(board, m0, kind="blocked", summary="second")
+    clock.advance(minutes=1)
+    third = await post(board, m0, kind="update", summary="third")
+    for queued in (second, third):
+        assert queued["push_to"] == []
+        assert queued["coalesced_count"] == 2
+        assert await push_states(db, queued["seq"]) == ["queued", "queued"]
+
+    clock.advance(minutes=16)
+    fourth = await post(board, m0, kind="update", summary="fourth")
+    assert len(fourth["push_to"]) == 2
+    suffix = f" (+2 queued: seq {second['seq']}, {third['seq']}; /board read hb-api)"
+    assert all(t["line"].endswith(suffix) for t in fourth["push_to"])
+    assert await push_states(db, second["seq"]) == ["bundled", "bundled"]
+    own = await rows(db, "SELECT id FROM board_pushes WHERE post_seq = ?", fourth["seq"])
+    carriers = {r["id"] for r in own}
+    bundled = await rows(db, "SELECT bundled_into FROM board_pushes WHERE state = 'bundled'")
+    assert len(bundled) == 4
+    assert {r["bundled_into"] for r in bundled} == carriers
+
+
+async def _member_ids(db, *callers):
+    out = []
+    for c in callers:
+        row = await rows(
+            db, "SELECT id FROM board_members WHERE session_uuid = ?", c["session_uuid"]
+        )
+        out.append(row[0]["id"])
+    return out
+
+
+async def test_board_owed_promotes_queued_rows_once_the_window_ended(board, db, clock):
+    owner, (m0, m1) = await team(board)
+    first = await post(board, m0, kind="update", summary="first")
+    ids = await _member_ids(db, owner, m1)
+    await board.board_mark_pushed(caller=m0, seq=first["seq"], sent=ids)
+    clock.advance(minutes=1)
+    second = await post(board, m0, kind="update", summary="second")
+    third = await post(board, m0, kind="update", summary="third")
+    assert second["push_to"] == third["push_to"] == []
+
+    clock.advance(minutes=5)
+    assert (await board.board_owed(caller=m0))["owed"] == []  # window still open
+
+    clock.advance(minutes=11)
+    owed = (await board.board_owed(caller=m0))["owed"]
+    assert sorted(o["member_id"] for o in owed) == sorted(ids)
+    assert {o["seq"] for o in owed} == {third["seq"]}
+    suffix = f" (+1 queued: seq {second['seq']}; /board read hb-api)"
+    assert all(o["line"].endswith(suffix) for o in owed)
+    assert await push_states(db, second["seq"]) == ["bundled", "bundled"]
     assert await push_states(db, third["seq"]) == ["owed", "owed"]
+    stamped = await rows(db, "SELECT last_pushed_at FROM board_members WHERE id = ?", ids[0])
+    assert stamped[0]["last_pushed_at"] is not None
+
+
+async def test_mark_pushed_on_the_carrier_resolves_bundled_rows(board, db, clock):
+    owner, (m0, m1) = await team(board)
+    first = await post(board, m0, kind="update", summary="first")
+    ids = await _member_ids(db, owner, m1)
+    await board.board_mark_pushed(caller=m0, seq=first["seq"], sent=ids)
+    clock.advance(minutes=1)
+    second = await post(board, m0, kind="update", summary="second")
+    clock.advance(minutes=16)
+    carrier = await post(board, m0, kind="update", summary="carrier")
+    out = await board.board_mark_pushed(
+        caller=m0, seq=carrier["seq"], sent=[ids[0]], failed=[ids[1]]
+    )
+    assert (out["sent"], out["failed"]) == (1, 1)
+    states = {
+        r["member_id"]: r["state"]
+        for r in await rows(
+            db, "SELECT member_id, state FROM board_pushes WHERE post_seq = ?", second["seq"]
+        )
+    }
+    assert states == {ids[0]: "sent", ids[1]: "failed"}
+
+
+async def test_queued_rows_older_than_30_minutes_fall_back_to_the_digest(board, db, clock):
+    owner, (m0, m1) = await team(board)
+    first = await post(board, m0, kind="update", summary="first")
+    second = await post(board, m0, kind="update", summary="second")
+    clock.advance(minutes=31)
+    await board.board_digest(session_uuid=owner["session_uuid"])
+    assert await push_states(db, first["seq"]) == ["digest", "digest"]
+    assert await push_states(db, second["seq"]) == ["digest", "digest"]
+
+
+async def test_superseded_same_name_member_gets_no_push(board, db):
+    owner, (m0,) = await team(board, 1)
+    reborn = make_caller("member0")
+    joined = await board.board_join(caller=reborn, slug="hb-api")
+    assert joined["status"] == "success"
+    out = await post(board, owner, kind="update")
+    assert [t["address"]["name"] for t in out["push_to"]] == ["member0"]
+    assert out["push_to"][0]["member_id"] == (await _member_ids(db, reborn))[0]
+    assert await _member_ids_or_none(db, m0) == []
+
+
+async def _member_ids_or_none(db, caller):
+    found = await rows(
+        db, "SELECT id FROM board_members WHERE session_uuid = ?", caller["session_uuid"]
+    )
+    return [r["id"] for r in found]
+
+
+async def test_member_who_left_gets_no_push(board):
+    owner, (m0, m1) = await team(board)
+    assert (await board.board_leave(caller=m1, slug="hb-api"))["status"] == "success"
+    out = await post(board, owner, kind="update")
+    assert [t["address"]["name"] for t in out["push_to"]] == ["member0"]
 
 
 async def test_push_line_carries_unread_suffix_only_when_unread(board, clock):
     owner, (m0, m1) = await team(board)
     await post(board, m0, kind="update", summary="u1")
-    await post(board, m0, kind="update", summary="u2")
-    out = await post(board, m0, kind="blocked", summary="stuck")
+    queued = await post(board, m0, kind="update", summary="u2")
+    out = await post(board, owner, kind="decided", summary="d")
     lines = {t["address"]["name"]: t["line"] for t in out["push_to"]}
-    assert lines["owner"] == "[board hb-api] blocked: stuck (+2 unread)"
-    # after reading, the next push carries no suffix
-    await board.board_read(caller=owner, slug="hb-api")
+    assert lines["member0"] == "[board hb-api] decided: d"
+    suffix = f" (+1 queued: seq {queued['seq']}; /board read hb-api)"
+    assert lines["member1"] == "[board hb-api] decided: d (+2 unread)" + suffix
+    # after reading, the next push carries no unread suffix
+    await board.board_read(caller=m1, slug="hb-api")
     clock.advance(minutes=20)
-    out2 = await post(board, m0, kind="blocked", summary="again")
+    out2 = await post(board, owner, kind="decided", summary="again")
     lines2 = {t["address"]["name"]: t["line"] for t in out2["push_to"]}
-    assert lines2["owner"] == "[board hb-api] blocked: again"
-    assert lines2["member1"] == "[board hb-api] blocked: again (+3 unread)"
+    assert lines2["member1"] == "[board hb-api] decided: again"
+    assert lines2["member0"] == "[board hb-api] decided: again (+1 unread)"
 
 
 async def test_close_pushes_like_decided(board):
@@ -293,7 +403,7 @@ async def test_close_pushes_like_decided(board):
     assert out["push_to"][0]["line"].startswith("[board hb-api] close: agreed")
 
 
-async def test_concurrent_posts_produce_one_owed_and_one_coalesced(board, db):
+async def test_concurrent_posts_produce_one_owed_and_one_queued(board, db):
     owner, (m0,) = await team(board, 1)
     a, b = await asyncio.gather(
         post(board, owner, summary="one"), post(board, owner, summary="two")
@@ -304,7 +414,7 @@ async def test_concurrent_posts_produce_one_owed_and_one_coalesced(board, db):
         "(SELECT id FROM board_members WHERE session_uuid = ?)",
         m0["session_uuid"],
     )
-    assert sorted(r["state"] for r in states) == ["coalesced", "owed"]
+    assert sorted(r["state"] for r in states) == ["owed", "queued"]
     assert len(a["push_to"]) + len(b["push_to"]) == 1
     assert a["coalesced_count"] + b["coalesced_count"] == 1
 

@@ -589,7 +589,7 @@ class SQLiteBackend(BaseDatabaseBackend):
                     if "duplicate column" not in str(e).lower():
                         raise
 
-        # Board: handoff addressees, push bundling and delivery-lease columns for
+        # Board: handoff addressees, push bundling, delivery-lease and ack-key columns for
         # older databases. Check and ALTER run inside one write transaction, so two
         # processes upgrading the same file cannot both see the column missing.
         # name_seen_at is backfilled from last_seen_at once, when it is added
@@ -601,6 +601,7 @@ class SQLiteBackend(BaseDatabaseBackend):
             ("board_posts", "to_addresses", "TEXT", None),
             ("board_pushes", "bundled_into", "INTEGER", None),
             ("board_pushes", "leased_until", "TEXT", None),
+            ("board_pushes", "origin_member_id", "INTEGER", None),
             ("board_sessions", "name_seen_at", "TEXT", _backfill_name_seen_at),
         ):
             await self._add_column_serialised(_table, _col, _type, _backfill)

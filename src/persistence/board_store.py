@@ -73,7 +73,8 @@ _DDL_TEMPLATE: tuple[str, ...] = (
     "created_at {TS} NOT NULL, "
     "sent_at {TS}, "
     "bundled_into BIGINT, "
-    "leased_until {TS})",
+    "leased_until {TS}, "
+    "origin_member_id BIGINT)",
     "CREATE INDEX IF NOT EXISTS idx_board_pushes_member_state ON board_pushes(member_id, state)",
     "CREATE INDEX IF NOT EXISTS idx_board_pushes_state_created ON board_pushes(state, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_board_pushes_post ON board_pushes(post_seq)",

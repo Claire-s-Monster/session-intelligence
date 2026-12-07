@@ -78,8 +78,14 @@ _MEMBER_SELECT = (
     "FROM board_members m LEFT JOIN board_sessions s ON s.session_uuid = m.session_uuid "
 )
 
+# A delivery's ack key: the member row it was created for. A reclaim moves an
+# in-flight push to the surviving row but records that origin, so the key (like
+# delivery_key) never changes after a hand-out and board_mark_pushed matches it.
+_ACK_KEY = "COALESCE(origin_member_id, member_id)"
+
 _PUSH_ROWS_SELECT = (
     "SELECT pu.id AS push_id, pu.post_seq, pu.member_id, pu.created_at AS pushed_at, "
+    "COALESCE(pu.origin_member_id, pu.member_id) AS ack_id, "
     "po.kind, po.summary, po.to_addresses, b.slug, b.contract, po.board_id, "
     "m.session_uuid AS member_uuid, m.last_read_seq, "
     f"{_MEMBER_NAME} AS name, "
@@ -256,6 +262,16 @@ def _json_list(value: Any) -> list[dict[str, Any]]:
     return value if isinstance(value, list) else []
 
 
+def _addressed_ids(to_addresses: Any) -> set[int]:
+    """Member ids a handoff's `to` list names (the history as posted, never rewritten)."""
+    out: set[int] = set()
+    for addr in _json_list(to_addresses):
+        member_id = addr.get("member_id") if isinstance(addr, dict) else None
+        if member_id is not None:
+            out.add(int(member_id))
+    return out
+
+
 def _older_claim(claimed_at: Any, mine: datetime) -> bool:
     """True when a stored name claim is strictly older than `mine` (no claim counts).
 
@@ -387,9 +403,12 @@ class BoardEngine:
             await tx.fetch("SELECT id FROM board_boards WHERE id = ?" + tx.board_lock, board_id)
 
     async def _remove_member(self, tx: BoardTx, member_id: int) -> None:
-        """Delete a member row and cancel the deliveries still pending for it."""
+        """Delete a member row and cancel the deliveries still pending for it.
+
+        A cancelled row never keeps bundled_into, so no carrier points at it.
+        """
         await tx.execute(
-            "UPDATE board_pushes SET state = 'cancelled' "
+            "UPDATE board_pushes SET state = 'cancelled', bundled_into = NULL "
             "WHERE member_id = ? AND state IN ('owed', 'queued', 'bundled')",
             member_id,
         )
@@ -536,19 +555,19 @@ class BoardEngine:
             line = _push_line(row["slug"], row["contract"], row["kind"], row["summary"], unread)
             addressed: bool | None = None
             if row["kind"] == "handoff":
-                to_list = _json_list(row["to_addresses"])
-                addressed = any(a.get("member_id") == row["member_id"] for a in to_list)
+                addressed = int(row["ack_id"]) in _addressed_ids(row["to_addresses"])
                 if addressed:
                     line = ACTION_PREFIX + line
             bundled = await tx.fetch(
-                "SELECT post_seq FROM board_pushes WHERE bundled_into = ? ORDER BY post_seq",
+                "SELECT post_seq FROM board_pushes WHERE bundled_into = ? AND state = 'bundled' "
+                "ORDER BY post_seq",
                 row["push_id"],
             )
             if bundled:
                 line += _queued_suffix(row["slug"], [int(b["post_seq"]) for b in bundled])
             target = PushTarget(
                 address=_address(row["name"], row["ref"]),
-                member_id=row["member_id"],
+                member_id=row["ack_id"],
                 session_uuid=row["member_uuid"],
                 line=line,
                 addressed=addressed,
@@ -1096,7 +1115,8 @@ class BoardEngine:
         board). Otherwise a member row, then an invite. The caller's own row
         (`own`) is removed first, so the old row's id, read cursor and pending
         pushes carry over; own's pending pushes are moved onto it beforehand
-        (_move_pushes), so nothing addressed to the caller is lost. An own
+        (_move_pushes, which keeps each handed-out push's ack key), so nothing
+        addressed to the caller is lost. An own
         owner/member row is only replaced to take over a superseded owner row.
         Returns the caller's member row, or None when nothing was rebound.
         """
@@ -1131,89 +1151,98 @@ class BoardEngine:
         return await self._member(tx, board_id, caller.session_uuid)
 
     async def _move_pushes(self, tx: BoardTx, src_id: int, dst_id: int) -> None:
-        """Move src's pending pushes onto dst, one pending delivery per post.
+        """Move src's pending pushes onto dst without touching anything handed out.
 
-        When both rows hold a pending push for the same post, the owed one
-        survives (it may be an addressed handoff that must stay urgent);
-        otherwise dst's copy does. A cancelled owed carrier hands its bundled
-        rows to the surviving owed copy, or back to 'queued' when that copy is
-        itself not owed. Handoff posts addressed to src are re-addressed to
-        dst so the moved delivery keeps its ACTION prefix. Push rows are
-        locked after the board and member rows (the post path's order).
+        Invariants (each a past bug):
+        - Nothing is re-parented: a bundled row stays bundled into the carrier
+          whose notification advertised it, and the carrier moves with it (both
+          are src's rows), so a carrier's ack settles exactly what it carried.
+        - A moved owed/bundled row keeps its ack key (origin_member_id, see
+          _ACK_KEY), delivery_key (its id) and lease, so an ack from the
+          hand-out that saw it still lands, and a lapsed lease re-offers it to
+          the live session instead of stranding it on a deleted row.
+        - Per post, of src's and dst's pending copies one survivor is chosen
+          (an owed addressed handoff first, then owed, bundled, queued; then a
+          carrier with bundled rows; then src's copy). The others are cancelled
+          only if nothing depends on them: a queued row, or an owed row with no
+          bundled rows (its ack then matches nothing, and the survivor still
+          delivers the post to the same session). Bundled rows and carriers are
+          never cancelled. Cancelled rows get bundled_into = NULL.
+        - Settled history is never rewritten: posts' `to` lists stay as posted,
+          and the ACTION prefix follows the ack key (the addressed member id).
+
+        Push rows are locked after the board and member rows (the post path's
+        order).
         """
-        pending = "state IN ('owed', 'queued', 'bundled')"
-        sql = (
-            "SELECT id, post_seq, state FROM board_pushes WHERE member_id = ? AND "
-            + pending
-            + " ORDER BY id"
-            + tx.board_lock
+        found = await tx.fetch(
+            "SELECT id, post_seq, member_id, state, bundled_into, "
+            f"{_ACK_KEY} AS ack_id FROM board_pushes "
+            "WHERE member_id IN (?, ?) AND state IN ('owed', 'queued', 'bundled') "
+            "ORDER BY id" + tx.board_lock,
+            src_id,
+            dst_id,
         )
-        src = await tx.fetch(sql, src_id)
-        if not src:
+        if not any(int(r["member_id"]) == src_id for r in found):
             return
-        dst: dict[int, dict[str, Any]] = {}
-        for row in await tx.fetch(sql, dst_id):
-            have = dst.get(int(row["post_seq"]))
-            if have is None or (row["state"] == "owed" and have["state"] != "owed"):
-                dst[int(row["post_seq"])] = row
+        carriers = {int(r["bundled_into"]) for r in found if r["state"] == "bundled"}
+        by_post: dict[int, list[dict[str, Any]]] = {}
+        for row in found:
+            by_post.setdefault(int(row["post_seq"]), []).append(row)
+        shared = [
+            seq
+            for seq, group in by_post.items()
+            if len(group) > 1 and any(int(r["member_id"]) == src_id for r in group)
+        ]
+        addressed: dict[int, set[int]] = {}
+        if shared:
+            marks = ", ".join("?" for _ in shared)
+            for p in await tx.fetch(
+                "SELECT seq, to_addresses FROM board_posts "  # noqa: S608
+                f"WHERE kind = 'handoff' AND seq IN ({marks})",
+                *shared,
+            ):
+                addressed[int(p["seq"])] = _addressed_ids(p["to_addresses"])
+        state_rank = {"owed": 0, "bundled": 1, "queued": 2}
+
+        def pinned(row: dict[str, Any]) -> bool:
+            return row["state"] == "bundled" or int(row["id"]) in carriers
+
         cancel: list[int] = []
-        for row in src:
-            other = dst.get(int(row["post_seq"]))
-            if other is None:
-                continue
-            if row["state"] == "owed" and other["state"] != "owed":
-                cancel.append(int(other["id"]))
-                continue
-            cancel.append(int(row["id"]))
-            if row["state"] == "owed":
-                if other["state"] == "owed":
-                    await tx.execute(
-                        "UPDATE board_pushes SET bundled_into = ? "
-                        "WHERE bundled_into = ? AND state = 'bundled'",
-                        int(other["id"]),
-                        int(row["id"]),
-                    )
-                else:
-                    await tx.execute(
-                        "UPDATE board_pushes SET state = 'queued', bundled_into = NULL "
-                        "WHERE bundled_into = ? AND state = 'bundled'",
-                        int(row["id"]),
-                    )
+        for seq in shared:
+            group = by_post[seq]
+            to_ids = addressed.get(seq, set())
+
+            def rank(row: dict[str, Any], to_ids: set[int] = to_ids) -> tuple[int, ...]:
+                return (
+                    0 if row["state"] == "owed" and int(row["ack_id"]) in to_ids else 1,
+                    state_rank[row["state"]],
+                    0 if pinned(row) else 1,
+                    0 if int(row["member_id"]) == src_id else 1,
+                    int(row["id"]),
+                )
+
+            survivor = min(group, key=rank)
+            cancel.extend(int(r["id"]) for r in group if r is not survivor and not pinned(r))
         if cancel:
             marks = ", ".join("?" for _ in cancel)
             await tx.execute(
-                f"UPDATE board_pushes SET state = 'cancelled' WHERE id IN ({marks})",  # noqa: S608
+                "UPDATE board_pushes SET state = 'cancelled', bundled_into = NULL "  # noqa: S608
+                f"WHERE id IN ({marks})",
                 *cancel,
             )
+        # Handed-out rows keep their ack key; queued rows were never handed out
+        # and simply become dst's.
         await tx.execute(
-            "UPDATE board_pushes SET member_id = ? WHERE member_id = ? AND " + pending,
+            f"UPDATE board_pushes SET origin_member_id = {_ACK_KEY}, member_id = ? "
+            "WHERE member_id = ? AND state IN ('owed', 'bundled')",
             dst_id,
             src_id,
         )
-        posts = await tx.fetch(
-            "SELECT seq, to_addresses FROM board_posts WHERE kind = 'handoff' "
-            "AND to_addresses IS NOT NULL "
-            "AND board_id = (SELECT board_id FROM board_members WHERE id = ?)",
+        await tx.execute(
+            "UPDATE board_pushes SET member_id = ? WHERE member_id = ? AND state = 'queued'",
             dst_id,
+            src_id,
         )
-        for p in posts:
-            to_list = _json_list(p["to_addresses"])
-            if not any(a.get("member_id") == src_id for a in to_list):
-                continue
-            moved: list[dict[str, Any]] = []
-            for addr in to_list:
-                if addr.get("member_id") == src_id:
-                    addr = addr | {"member_id": dst_id}
-                if addr.get("member_id") == dst_id and any(
-                    m.get("member_id") == dst_id for m in moved
-                ):
-                    continue
-                moved.append(addr)
-            await tx.execute(
-                f"UPDATE board_posts SET to_addresses = {tx.json_in} WHERE seq = ?",
-                json.dumps(moved),
-                p["seq"],
-            )
 
     async def _drop_superseded(self, tx: BoardTx, board_id: int, caller: BoardCaller) -> bool:
         """Merge any superseded rows still left into the caller's row; True if any.
@@ -1491,6 +1520,16 @@ class BoardEngine:
             await self._lock_boards(tx, [post["board_id"]])
             touched = sorted(set(sent_ids) | set(failed_ids))
             if touched and tx.board_lock:
+                # Acks name ack keys; a push moved by a reclaim lives on another
+                # member row now, which is locked too (members before pushes).
+                marks = ", ".join("?" for _ in touched)
+                current = await tx.fetch(
+                    "SELECT DISTINCT member_id FROM board_pushes "  # noqa: S608
+                    f"WHERE post_seq = ? AND {_ACK_KEY} IN ({marks})",
+                    seq,
+                    *touched,
+                )
+                touched = sorted(set(touched) | {int(r["member_id"]) for r in current})
                 marks = ", ".join("?" for _ in touched)
                 await tx.fetch(
                     f"SELECT id FROM board_members WHERE id IN ({marks}) "  # noqa: S608
@@ -1503,7 +1542,7 @@ class BoardEngine:
                 carriers = await self._owed_ids(tx, seq, marks, sent_ids)
                 n_sent = await tx.execute(
                     "UPDATE board_pushes SET state = 'sent', sent_at = ? "  # noqa: S608
-                    f"WHERE post_seq = ? AND state = 'owed' AND member_id IN ({marks})",
+                    f"WHERE post_seq = ? AND state = 'owed' AND {_ACK_KEY} IN ({marks})",
                     now,
                     seq,
                     *sent_ids,
@@ -1514,7 +1553,7 @@ class BoardEngine:
                 carriers = await self._owed_ids(tx, seq, marks, failed_ids)
                 n_failed = await tx.execute(
                     "UPDATE board_pushes SET state = 'failed' "  # noqa: S608
-                    f"WHERE post_seq = ? AND state = 'owed' AND member_id IN ({marks})",
+                    f"WHERE post_seq = ? AND state = 'owed' AND {_ACK_KEY} IN ({marks})",
                     seq,
                     *failed_ids,
                 )
@@ -1546,7 +1585,7 @@ class BoardEngine:
     async def _owed_ids(tx: BoardTx, seq: int, marks: str, members: list[int]) -> list[int]:
         rows = await tx.fetch(
             "SELECT id FROM board_pushes WHERE post_seq = ? AND state = 'owed' "  # noqa: S608
-            f"AND member_id IN ({marks})",
+            f"AND {_ACK_KEY} IN ({marks})",
             seq,
             *members,
         )

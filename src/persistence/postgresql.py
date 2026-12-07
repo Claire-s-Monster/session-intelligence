@@ -149,6 +149,8 @@ _MIGRATIONS = (
     "ALTER TABLE board_pushes ADD COLUMN IF NOT EXISTS bundled_into BIGINT",
     # Delivery lease: one hand-out of an owed push at a time.
     "ALTER TABLE board_pushes ADD COLUMN IF NOT EXISTS leased_until TIMESTAMPTZ",
+    # Ack key of a push moved by an owner reclaim: the member row it was created for.
+    "ALTER TABLE board_pushes ADD COLUMN IF NOT EXISTS origin_member_id BIGINT",
     # Name claim time: set only by calls that carry the caller's name, never by
     # the uuid-only digest heartbeat, so a stale name cannot stay live. Existing
     # rows are backfilled from last_seen_at ONCE, when the column is added: name

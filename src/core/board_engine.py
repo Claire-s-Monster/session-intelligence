@@ -101,12 +101,28 @@ _PUSH_ROWS_SELECT = (
 # Owner-gone evidence, shared by the claim check and the digest query: the
 # outcome of the most recently delivered carrier push to the owner. Pending
 # (owed/queued), expired and bundled rows are not outcomes and never mask one.
-_OWNER_PUSH_STATE_SQL = (
-    "SELECT pu.state FROM board_pushes pu JOIN board_members om ON om.id = pu.member_id "
+# {col} is the state or the outcome time: sent_at holds the ack time of a sent
+# or a failed carrier; failed rows from before that fall back to created_at.
+_OWNER_PUSH_SQL = (
+    "SELECT {col} FROM board_pushes pu JOIN board_members om ON om.id = pu.member_id "
     "WHERE om.board_id = {board} AND om.session_uuid = {owner} "
     "AND pu.state IN ('sent', 'failed') AND pu.bundled_into IS NULL "
     "ORDER BY pu.created_at DESC, pu.id DESC LIMIT 1"
 )
+_OWNER_PUSH_AT = "COALESCE(pu.sent_at, pu.created_at)"
+
+
+def _owner_gone_reason(
+    seen_at: datetime | None, push_state: str | None, push_at: datetime | None, now: datetime
+) -> str:
+    """Why the owner counts as gone ("" if not): unseen for 3 days, or a failed
+    last push with no sign of life from the owner's session since that failure."""
+    if seen_at is not None and now - seen_at > OWNER_GONE_AFTER:
+        return f"{_days(now - seen_at)}d"
+    if push_state == "failed" and (seen_at is None or push_at is None or seen_at <= push_at):
+        return "push failed"
+    return ""
+
 
 _DIGEST_SQL = (
     "SELECT m.id AS member_id, m.role, m.invite_mode, m.last_read_seq, "
@@ -130,8 +146,10 @@ _DIGEST_SQL = (
     "AS owner_name, "
     "(SELECT s.last_seen_at FROM board_sessions s WHERE s.session_uuid = b.owner_uuid) "
     "AS owner_seen, ("
-    + _OWNER_PUSH_STATE_SQL.format(board="b.id", owner="b.owner_uuid")
-    + ") AS owner_push_state "
+    + _OWNER_PUSH_SQL.format(col="pu.state", board="b.id", owner="b.owner_uuid")
+    + ") AS owner_push_state, ("
+    + _OWNER_PUSH_SQL.format(col=_OWNER_PUSH_AT, board="b.id", owner="b.owner_uuid")
+    + ") AS owner_push_at "
     "FROM board_members m JOIN board_boards b ON b.id = m.board_id "
     "WHERE m.session_uuid = ? AND (b.status = 'open' OR (b.status = 'closed' "
     "AND m.role IN ('owner', 'member') AND EXISTS (SELECT 1 FROM board_posts c "
@@ -1161,7 +1179,7 @@ class BoardEngine:
         offered again (board_owed, replay and the post result only hand out
         'owed'), never swept or promoted (the sweep and _flush_queued only read
         owed/queued/bundled), and no input to the throttle or the owner-gone
-        check (acks and _OWNER_PUSH_STATE_SQL only match owed/sent/failed). The
+        check (acks and _OWNER_PUSH_SQL only match owed/sent/failed). The
         post still reaches the session through board_digest while it is unread
         under the surviving row's read cursor. bundled_into is cleared so no
         row points at a carrier. member_id moves to dst (the row src is deleted)
@@ -1486,8 +1504,10 @@ class BoardEngine:
                 marks = ", ".join("?" for _ in failed_ids)
                 carriers = await self._owed_ids(tx, seq, marks, failed_ids)
                 n_failed = await tx.execute(
-                    "UPDATE board_pushes SET state = 'failed' "  # noqa: S608
+                    # sent_at records the failure time too (_OWNER_PUSH_AT).
+                    "UPDATE board_pushes SET state = 'failed', sent_at = ? "  # noqa: S608
                     f"WHERE post_seq = ? AND state = 'owed' AND {_ACK_KEY} IN ({marks})",
+                    now,
                     seq,
                     *failed_ids,
                 )
@@ -1708,22 +1728,25 @@ class BoardEngine:
     async def _owner_gone(
         self, tx: BoardTx, board: dict[str, Any], now: datetime
     ) -> tuple[bool, str]:
-        """Same two-part test as the digest: stale last_seen_at or a failed last push."""
+        """Same test as the digest (_owner_gone_reason)."""
         seen = await tx.fetchrow(
             "SELECT last_seen_at FROM board_sessions WHERE session_uuid = ?",
             board["owner_uuid"],
         )
-        seen_at = as_datetime(seen["last_seen_at"]) if seen else None
-        if seen_at is not None and now - seen_at > OWNER_GONE_AFTER:
-            return True, f"{_days(now - seen_at)}d"
-        state = await tx.fetchrow(
-            _OWNER_PUSH_STATE_SQL.format(board="?", owner="?"),
+        push = await tx.fetchrow(
+            _OWNER_PUSH_SQL.format(
+                col=f"pu.state AS state, {_OWNER_PUSH_AT} AS at", board="?", owner="?"
+            ),
             board["id"],
             board["owner_uuid"],
         )
-        if state is not None and state["state"] == "failed":
-            return True, "push failed"
-        return False, ""
+        why = _owner_gone_reason(
+            as_datetime(seen["last_seen_at"]) if seen else None,
+            push["state"] if push else None,
+            as_datetime(push["at"]) if push else None,
+            now,
+        )
+        return bool(why), why
 
     @_guard
     async def board_transfer_owner(
@@ -2001,13 +2024,13 @@ class BoardEngine:
             if r.get("board_status", "open") != "open":
                 continue  # closed board: only its unread posts are surfaced
             if r["role"] == "member":
-                seen = as_datetime(r["owner_seen"])
                 owner = r["owner_name"] or _short(r["owner_uuid"])
-                why = ""
-                if seen is not None and now - seen > OWNER_GONE_AFTER:
-                    why = f"{_days(now - seen)}d"
-                elif r["owner_push_state"] == "failed":
-                    why = "push failed"
+                why = _owner_gone_reason(
+                    as_datetime(r["owner_seen"]),
+                    r["owner_push_state"],
+                    as_datetime(r["owner_push_at"]),
+                    now,
+                )
                 if why:
                     gone_lines.append(
                         _clip(

@@ -1021,6 +1021,45 @@ async def test_reclaim_never_rewrites_settled_handoff_history(board, db, clock):
     assert sorted(a["member_id"] for a in view["to"]) == sorted([own_row, owner_row])
 
 
+async def _carrier_fails_after_reclaim(board, db, clock):
+    """Reclaim; the retired copy's ack is a no-op; the surviving carrier then fails."""
+    owner, peer, scratch, owner_row, own_row, seqs, _ = await _pending_mix(board, db, clock)
+    reclaimed = await _reclaim(board, clock, owner, scratch)
+    clock.advance(minutes=1)
+    out = await board.board_mark_pushed(caller=peer, seq=seqs["p2"], sent=[own_row])
+    assert (out["sent"], out["failed"]) == (0, 0), out
+    out = await board.board_mark_pushed(caller=peer, seq=seqs["p2"], failed=[owner_row])
+    assert out["failed"] == 1, out
+    return reclaimed, peer
+
+
+async def test_a_live_owner_is_not_gone_after_a_failed_push(board, db, clock):
+    """Finding 4: any call from the owner after the failure keeps the board theirs."""
+    reclaimed, peer = await _carrier_fails_after_reclaim(board, db, clock)
+    clock.advance(minutes=1)
+    await board.board_digest(session_uuid=reclaimed["session_uuid"])
+    theirs = (await board.board_digest(session_uuid=peer["session_uuid"]))["digest"]
+    assert "owner gone" not in theirs, theirs
+    out = await board.board_transfer_owner(
+        caller=peer, slug="cfg", new_owner={"name": "peer", "ref": "p1"}
+    )
+    assert out["status"] == "error" and out["code"] == "not_owner", out
+    assert await _owner_uuid(db, "cfg") == reclaimed["session_uuid"]
+
+
+async def test_a_silent_owner_after_a_failed_push_can_be_claimed(board, db, clock):
+    """Finding 4 counterpart: with no sign of life since the failure, a member may claim."""
+    reclaimed, peer = await _carrier_fails_after_reclaim(board, db, clock)
+    clock.advance(minutes=1)
+    theirs = (await board.board_digest(session_uuid=peer["session_uuid"]))["digest"]
+    assert "owner gone" in theirs and "push failed" in theirs, theirs
+    out = await board.board_transfer_owner(
+        caller=peer, slug="cfg", new_owner={"name": "peer", "ref": "p1"}
+    )
+    assert out["status"] == "success", out
+    assert await _owner_uuid(db, "cfg") == peer["session_uuid"]
+
+
 async def test_concurrent_pg_migrators_backfill_once(db):
     """R7 (PG): a second migrator waits on the lock and then skips the backfill."""
     _pg_only(db)

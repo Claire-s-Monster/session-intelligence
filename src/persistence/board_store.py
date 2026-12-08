@@ -169,6 +169,15 @@ class BoardTx:
     json_in = "?"
     # Scalar max of two values; canonical text on SQLite orders by instant.
     greatest = "MAX"
+    # True where timestamps are text (SQLite): SQL MAX would compare strings, so
+    # callers take the monotonic max on parsed datetimes under the write lock.
+    text_timestamps = False
+
+    async def newest(self, sql: str, args: tuple[Any, ...], column: str, now: datetime) -> datetime:
+        """max(now, stored) for one row, compared chronologically across text formats."""
+        row = await self.fetchrow(sql, *args)
+        stored = as_datetime(row[column]) if row else None
+        return max(now, stored) if stored else now
 
     def __init__(self, conn: Any) -> None:
         self._conn = conn
@@ -232,6 +241,8 @@ class PgBoardTx(BoardTx):
 
 
 class SqliteBoardTx(BoardTx):
+    text_timestamps = True
+
     @staticmethod
     def _args(args: tuple[Any, ...]) -> tuple[Any, ...]:
         return tuple(sqlite_ts(a) if isinstance(a, datetime) else a for a in args)

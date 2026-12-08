@@ -1072,6 +1072,65 @@ async def test_a_delayed_heartbeat_cannot_make_a_live_owner_look_gone(board, db,
     assert await _owner_uuid(db, "cfg") == reclaimed["session_uuid"]
 
 
+async def test_a_legacy_format_heartbeat_is_not_rolled_back_by_a_delayed_digest(board, db, clock):
+    """SQLite: stored 12:15 in legacy text, failure 12:14, delayed canonical 12:13 digest."""
+    if isinstance(db, PostgreSQLBackend):
+        pytest.skip("TIMESTAMPTZ compares by instant")
+    reclaimed, peer = await _carrier_fails_after_reclaim(board, db, clock)
+    stored = clock.t + timedelta(minutes=1)
+    legacy = stored.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S+00:00")
+    async with db.board_tx() as tx:
+        await tx.execute(
+            "UPDATE board_sessions SET last_seen_at = ? WHERE session_uuid = ?",
+            legacy,
+            reclaimed["session_uuid"],
+        )
+    clock.t = stored - timedelta(minutes=2)
+    await board.board_digest(session_uuid=reclaimed["session_uuid"])
+    (row,) = await rows(
+        db,
+        "SELECT last_seen_at FROM board_sessions WHERE session_uuid = ?",
+        reclaimed["session_uuid"],
+    )
+    assert as_datetime(row["last_seen_at"]) == stored, row
+    clock.t = stored + timedelta(minutes=1)
+    out = await board.board_transfer_owner(
+        caller=peer, slug="cfg", new_owner={"name": "peer", "ref": "p1"}
+    )
+    assert out["status"] == "error" and out["code"] == "not_owner", out
+    assert await _owner_uuid(db, "cfg") == reclaimed["session_uuid"]
+
+
+async def test_sqlite_migration_normalises_legacy_board_session_times(tmp_path):
+    """Legacy last_seen_at/name_seen_at text is rewritten canonically, once."""
+    import sqlite3
+
+    from persistence.sqlite import SQLiteBackend
+
+    path = tmp_path / "legacy_times.db"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE board_sessions (session_uuid TEXT PRIMARY KEY, session_name TEXT NOT "
+        "NULL, session_ref TEXT, project_path TEXT, last_seen_at TEXT NOT NULL, "
+        "name_seen_at TEXT)"
+    )
+    conn.execute(
+        "INSERT INTO board_sessions VALUES "
+        "('u', 'n', NULL, NULL, '2026-12-06 12:15:00+00:00', '2026-12-06 14:00:00+02:00')"
+    )
+    conn.commit()
+    conn.close()
+    for _ in range(2):  # the second initialize must be a no-op
+        backend = SQLiteBackend(str(path))
+        await backend.initialize()
+        try:
+            (row,) = await rows(backend, "SELECT last_seen_at, name_seen_at FROM board_sessions")
+            assert row["last_seen_at"] == "2026-12-06T12:15:00.000000+00:00"
+            assert row["name_seen_at"] == "2026-12-06T12:00:00.000000+00:00"
+        finally:
+            await backend.close()
+
+
 async def test_a_silent_owner_after_a_failed_push_can_be_claimed(board, db, clock):
     """Finding 4 counterpart: with no sign of life since the failure, a member may claim."""
     reclaimed, peer = await _carrier_fails_after_reclaim(board, db, clock)

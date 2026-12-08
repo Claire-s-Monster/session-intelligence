@@ -606,6 +606,7 @@ class SQLiteBackend(BaseDatabaseBackend):
             ("board_sessions", "name_seen_at", "TEXT", _backfill_name_seen_at),
         ):
             await self._add_column_serialised(_table, _col, _type, _backfill)
+        await self._normalise_board_session_times()
 
         if db_path != ":memory:":
             self._board_connection = await aiosqlite.connect(db_path, timeout=30.0)
@@ -615,6 +616,37 @@ class SQLiteBackend(BaseDatabaseBackend):
 
         self._is_connected = True
         logger.info(f"SQLite database initialized: {self.db_path}")
+
+    async def _normalise_board_session_times(self) -> None:
+        """Rewrite board_sessions timestamps to canonical text (sqlite_ts), idempotently.
+
+        last_seen_at and name_seen_at are compared as text in SQL (<=, ordering),
+        which only orders by instant in one format. Legacy rows (space separator,
+        no fraction, other offsets) are rewritten once; canonical rows are left
+        alone, so reruns write nothing. Runs in one BEGIN IMMEDIATE transaction.
+        """
+        conn = self._ensure_connected()
+        if conn.in_transaction:
+            await conn.commit()
+        await conn.execute("BEGIN IMMEDIATE")
+        try:
+            cursor = await conn.execute(
+                "SELECT session_uuid, last_seen_at, name_seen_at FROM board_sessions"
+            )
+            found = await cursor.fetchall()
+            await cursor.close()
+            for session_uuid, last_seen, name_seen in found:
+                fixed = (sqlite_ts(last_seen), sqlite_ts(name_seen))
+                if fixed != (last_seen, name_seen):
+                    await conn.execute(
+                        "UPDATE board_sessions SET last_seen_at = ?, name_seen_at = ? "
+                        "WHERE session_uuid = ?",
+                        (*fixed, session_uuid),
+                    )
+        except BaseException:
+            await conn.rollback()
+            raise
+        await conn.commit()
 
     async def _add_column_serialised(
         self,

@@ -358,6 +358,19 @@ class BoardEngine:
         Monotonic: a delayed call stamped earlier than the stored claim leaves
         the row alone, so it cannot roll back a rename or a newer claim time.
         """
+        seen = now
+        seen_sql = (
+            f"{tx.greatest}(COALESCE(board_sessions.last_seen_at, excluded.last_seen_at), "
+            "excluded.last_seen_at)"
+        )
+        if tx.text_timestamps:
+            seen = await tx.newest(
+                "SELECT last_seen_at FROM board_sessions WHERE session_uuid = ?",
+                (caller.session_uuid,),
+                "last_seen_at",
+                now,
+            )
+            seen_sql = "excluded.last_seen_at"
         await tx.execute(
             "INSERT INTO board_sessions "
             "(session_uuid, session_name, session_ref, project_path, last_seen_at, "
@@ -368,9 +381,7 @@ class BoardEngine:
             "ELSE excluded.session_ref END, "
             "session_name = excluded.session_name, "
             "project_path = COALESCE(excluded.project_path, board_sessions.project_path), "
-            f"last_seen_at = {tx.greatest}("
-            "COALESCE(board_sessions.last_seen_at, excluded.last_seen_at), "
-            "excluded.last_seen_at), "
+            f"last_seen_at = {seen_sql}, "
             "name_seen_at = excluded.name_seen_at "
             "WHERE board_sessions.name_seen_at IS NULL "
             "OR board_sessions.name_seen_at <= excluded.name_seen_at",
@@ -378,7 +389,7 @@ class BoardEngine:
             caller.session_name,
             caller.session_ref,
             caller.project_path,
-            now,
+            seen,
             now,
         )
 
@@ -1965,13 +1976,26 @@ class BoardEngine:
             raise BoardError("invalid_params", "session_uuid is required")
         now = self.now()
         async with self._session(None, now) as tx:
-            known = await tx.execute(
-                f"UPDATE board_sessions SET last_seen_at = "  # noqa: S608
-                f"{tx.greatest}(COALESCE(last_seen_at, ?), ?) WHERE session_uuid = ?",
-                now,
-                now,
-                session_uuid,
-            )
+            if tx.text_timestamps:
+                seen = await tx.newest(
+                    "SELECT last_seen_at FROM board_sessions WHERE session_uuid = ?",
+                    (session_uuid,),
+                    "last_seen_at",
+                    now,
+                )
+                known = await tx.execute(
+                    "UPDATE board_sessions SET last_seen_at = ? WHERE session_uuid = ?",
+                    seen,
+                    session_uuid,
+                )
+            else:
+                known = await tx.execute(
+                    f"UPDATE board_sessions SET last_seen_at = "  # noqa: S608
+                    f"{tx.greatest}(COALESCE(last_seen_at, ?), ?) WHERE session_uuid = ?",
+                    now,
+                    now,
+                    session_uuid,
+                )
             if not known:
                 pending = await tx.fetchrow(
                     "SELECT 1 AS x FROM board_members WHERE session_uuid IS NULL LIMIT 1"

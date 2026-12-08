@@ -167,6 +167,8 @@ class BoardTx:
     # Appended to a SELECT: lock its rows but skip those another tx holds.
     skip_locked = ""
     json_in = "?"
+    # Scalar max of two values; canonical text on SQLite orders by instant.
+    greatest = "MAX"
 
     def __init__(self, conn: Any) -> None:
         self._conn = conn
@@ -198,6 +200,7 @@ class PgBoardTx(BoardTx):
     board_lock = " FOR UPDATE"
     skip_locked = " FOR UPDATE SKIP LOCKED"
     json_in = "CAST(? AS JSONB)"
+    greatest = "GREATEST"
 
     @staticmethod
     def _convert(sql: str) -> str:

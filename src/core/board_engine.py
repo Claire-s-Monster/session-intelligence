@@ -368,7 +368,9 @@ class BoardEngine:
             "ELSE excluded.session_ref END, "
             "session_name = excluded.session_name, "
             "project_path = COALESCE(excluded.project_path, board_sessions.project_path), "
-            "last_seen_at = excluded.last_seen_at, "
+            f"last_seen_at = {tx.greatest}("
+            "COALESCE(board_sessions.last_seen_at, excluded.last_seen_at), "
+            "excluded.last_seen_at), "
             "name_seen_at = excluded.name_seen_at "
             "WHERE board_sessions.name_seen_at IS NULL "
             "OR board_sessions.name_seen_at <= excluded.name_seen_at",
@@ -1964,7 +1966,9 @@ class BoardEngine:
         now = self.now()
         async with self._session(None, now) as tx:
             known = await tx.execute(
-                "UPDATE board_sessions SET last_seen_at = ? WHERE session_uuid = ?",
+                f"UPDATE board_sessions SET last_seen_at = "  # noqa: S608
+                f"{tx.greatest}(COALESCE(last_seen_at, ?), ?) WHERE session_uuid = ?",
+                now,
                 now,
                 session_uuid,
             )

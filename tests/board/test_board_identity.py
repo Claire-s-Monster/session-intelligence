@@ -1047,6 +1047,31 @@ async def test_a_live_owner_is_not_gone_after_a_failed_push(board, db, clock):
     assert await _owner_uuid(db, "cfg") == reclaimed["session_uuid"]
 
 
+async def test_a_delayed_heartbeat_cannot_make_a_live_owner_look_gone(board, db, clock):
+    """A digest stamped before the failure, arriving late, never rolls last_seen_at back."""
+    reclaimed, peer = await _carrier_fails_after_reclaim(board, db, clock)
+    failed_at = clock.t
+    clock.advance(minutes=1)
+    await board.board_digest(session_uuid=reclaimed["session_uuid"])
+    fresh = clock.t
+    clock.t = failed_at - timedelta(minutes=1)
+    await board.board_digest(session_uuid=reclaimed["session_uuid"])
+    (row,) = await rows(
+        db,
+        "SELECT last_seen_at FROM board_sessions WHERE session_uuid = ?",
+        reclaimed["session_uuid"],
+    )
+    assert as_datetime(row["last_seen_at"]) == fresh, row
+    clock.t = fresh + timedelta(minutes=1)
+    theirs = (await board.board_digest(session_uuid=peer["session_uuid"]))["digest"]
+    assert "owner gone" not in theirs, theirs
+    out = await board.board_transfer_owner(
+        caller=peer, slug="cfg", new_owner={"name": "peer", "ref": "p1"}
+    )
+    assert out["status"] == "error" and out["code"] == "not_owner", out
+    assert await _owner_uuid(db, "cfg") == reclaimed["session_uuid"]
+
+
 async def test_a_silent_owner_after_a_failed_push_can_be_claimed(board, db, clock):
     """Finding 4 counterpart: with no sign of life since the failure, a member may claim."""
     reclaimed, peer = await _carrier_fails_after_reclaim(board, db, clock)

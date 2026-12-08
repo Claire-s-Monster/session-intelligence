@@ -1221,14 +1221,17 @@ class BoardEngine:
         if not old:
             return False
         own = await self._member(tx, board_id, caller.session_uuid)
-        if own is not None:
-            furthest = max(int(r["last_read_seq"]) for r in old)
-            if furthest > int(own["last_read_seq"]):
-                await tx.execute(
-                    "UPDATE board_members SET last_read_seq = ? WHERE id = ?",
-                    furthest,
-                    own["id"],
-                )
+        if own is None:
+            # Nothing of the caller's to merge into: removing the old rows would
+            # delete a membership the caller never received.
+            return False
+        furthest = max(int(r["last_read_seq"]) for r in old)
+        if furthest > int(own["last_read_seq"]):
+            await tx.execute(
+                "UPDATE board_members SET last_read_seq = ? WHERE id = ?",
+                furthest,
+                own["id"],
+            )
         for row in old:
             await self._remove_member(tx, row["id"])
         return True

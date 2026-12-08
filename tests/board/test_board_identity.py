@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from core.board_engine import ACTION_PREFIX
+from core.board_engine import ACTION_PREFIX, _caller
 from models.board_models import BoardAddress
 from persistence.board_store import as_datetime
 from persistence.postgresql import _BOARD_NAME_SEEN_MIGRATION, PostgreSQLBackend
@@ -1142,6 +1142,24 @@ async def test_a_silent_owner_after_a_failed_push_can_be_claimed(board, db, cloc
     )
     assert out["status"] == "success", out
     assert await _owner_uuid(db, "cfg") == peer["session_uuid"]
+
+
+async def test_drop_superseded_removes_nothing_when_the_caller_has_no_claim_on_the_name(
+    board, db, clock
+):
+    """A rename racing the stale loop leaves `own` unresolved; the old row is not deleted."""
+    owner = make_caller("lead")
+    worker = make_caller("worker", ref="w1")
+    await board.board_register(caller=worker)
+    await open_board(board, owner, "ds", [{"name": "worker"}], mode="later")
+    assert (await board.board_join(caller=worker, slug="ds"))["status"] == "success"
+    clock.advance(minutes=1)
+    fork = {**worker, "session_uuid": make_caller("x")["session_uuid"]}
+    await board.board_list(caller=fork)  # newer claim of worker/w1, no member row
+    async with board._tx() as tx:
+        (bid,) = [r["id"] for r in await tx.fetch("SELECT id FROM board_boards WHERE slug = 'ds'")]
+        assert await board._drop_superseded(tx, bid, _caller(fork)) is False
+    assert await _member_ids(db, worker)
 
 
 async def test_concurrent_pg_migrators_backfill_once(db):

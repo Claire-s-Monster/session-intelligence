@@ -233,8 +233,8 @@ def build_board_registry(
         engine.board_mark_pushed,
         "Round-table board: the post's author reports which push_to member_ids were sent or "
         "failed (failed receivers fall back to the digest). Pass member_id exactly as the "
-        "hand-out returned it: it is the delivery's ack key and does not change when an "
-        "owner reclaim moves the delivery to another member row.",
+        "hand-out returned it: it is the delivery's ack key. An ack for a delivery an "
+        "owner reclaim already sent to the digest succeeds and changes nothing.",
         {
             **caller,
             "seq": {"type": "integer"},

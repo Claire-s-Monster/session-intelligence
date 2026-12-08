@@ -78,9 +78,9 @@ _MEMBER_SELECT = (
     "FROM board_members m LEFT JOIN board_sessions s ON s.session_uuid = m.session_uuid "
 )
 
-# A delivery's ack key: the member row it was created for. A reclaim moves an
-# in-flight push to the surviving row but records that origin, so the key (like
-# delivery_key) never changes after a hand-out and board_mark_pushed matches it.
+# A delivery's ack key: the member row it was created for. A reclaim re-homes
+# the deleted row's pending pushes (as 'digest') on the surviving row but records
+# that origin, so the key (like delivery_key) never changes after a hand-out.
 _ACK_KEY = "COALESCE(origin_member_id, member_id)"
 
 _PUSH_ROWS_SELECT = (
@@ -1117,9 +1117,9 @@ class BoardEngine:
         (a --continue fork inheriting the owner's name+ref must not take the
         board). Otherwise a member row, then an invite. The caller's own row
         (`own`) is removed first, so the old row's id, read cursor and pending
-        pushes carry over; own's pending pushes are moved onto it beforehand
-        (_move_pushes, which keeps each handed-out push's ack key), so nothing
-        addressed to the caller is lost. An own
+        pushes carry over; own's unsettled pushes go to the digest beforehand
+        (_pushes_to_digest), so the posts behind them still reach the caller as
+        unread and are never pushed twice. An own
         owner/member row is only replaced to take over a superseded owner row.
         Returns the caller's member row, or None when nothing was rebound.
         """
@@ -1133,10 +1133,9 @@ class BoardEngine:
         cursor = int(keep["last_read_seq"])
         if own is not None:
             cursor = max(cursor, int(own["last_read_seq"]))
-            # Deliveries addressed to the caller's own row (urgent handoffs
-            # included) follow it onto the surviving row instead of being
-            # cancelled with it.
-            await self._move_pushes(tx, int(own["id"]), int(keep["id"]))
+            # Deliveries still pending for the caller's own row fall back to
+            # the digest (not cancelled, not re-offered) before it is deleted.
+            await self._pushes_to_digest(tx, int(own["id"]), int(keep["id"]))
             await self._remove_member(tx, own["id"])
         await tx.execute(
             "UPDATE board_members SET session_uuid = ?, last_read_seq = ? WHERE id = ?",
@@ -1153,155 +1152,28 @@ class BoardEngine:
             )
         return await self._member(tx, board_id, caller.session_uuid)
 
-    async def _move_pushes(self, tx: BoardTx, src_id: int, dst_id: int) -> None:
-        """Move src's pending pushes onto dst without touching anything handed out.
+    @staticmethod
+    async def _pushes_to_digest(tx: BoardTx, src_id: int, dst_id: int) -> None:
+        """Send src's unsettled pushes to the digest and re-home them on dst.
 
-        Invariants (each a past bug):
-        - Nothing is re-parented: a bundled row stays bundled into the carrier
-          whose notification advertised it, and the carrier moves with it (both
-          are src's rows), so a carrier's ack settles exactly what it carried.
-        - A moved owed/bundled row keeps its ack key (origin_member_id, see
-          _ACK_KEY), delivery_key (its id) and lease, so an ack from the
-          hand-out that saw it still lands, and a lapsed lease re-offers it to
-          the live session instead of stranding it on a deleted row.
-        - Per post, of src's and dst's pending copies one survivor is chosen
-          (an owed addressed handoff first, then owed, bundled, queued; then a
-          carrier with bundled rows; then src's copy). The others are cancelled
-          only if nothing depends on them: a queued row, or an owed row with no
-          bundled rows (its ack then matches nothing, and the survivor still
-          delivers the post to the same session). Bundled rows and carriers are
-          never cancelled. Cancelled rows get bundled_into = NULL.
-        - Exception, several owed copies of one post (both rows' carriers): the
-          session is offered it once. An in-flight (leased) copy is kept, else
-          the best-ranked. Another copy's bundled rows for posts the kept copy
-          already advertises are cancelled; if nothing else is left it is
-          cancelled. Otherwise, with neither copy in flight, its remaining
-          bundled rows are folded into the kept copy and it is cancelled; with
-          one in flight it is parked (leased until its digest sweep), so it is
-          never handed out again but its ack key still resolves.
-        - Settled history is never rewritten: posts' `to` lists stay as posted,
-          and the ACTION prefix follows the ack key (the addressed member id).
-
-        Push rows are locked after the board and member rows (the post path's
-        order).
+        Every pending row of src (queued, owed, bundled, carrier, leased or not)
+        ends in 'digest', the state the 30-min sweep uses: terminal, never
+        offered again (board_owed, replay and the post result only hand out
+        'owed'), never swept or promoted (the sweep and _flush_queued only read
+        owed/queued/bundled), and no input to the throttle or the owner-gone
+        check (acks and _OWNER_PUSH_STATE_SQL only match owed/sent/failed). The
+        post still reaches the session through board_digest while it is unread
+        under the surviving row's read cursor. bundled_into is cleared so no
+        row points at a carrier. member_id moves to dst (the row src is deleted)
+        and origin_member_id keeps the ack key, so a late ack from a hand-out
+        still names a real delivery but matches no 'owed' row and changes
+        nothing. dst's own pushes and settled rows are not touched, and no
+        post's `to` list is rewritten.
         """
-        found = await tx.fetch(
-            "SELECT id, post_seq, member_id, state, bundled_into, created_at, leased_until, "
-            f"{_ACK_KEY} AS ack_id FROM board_pushes "
-            "WHERE member_id IN (?, ?) AND state IN ('owed', 'queued', 'bundled') "
-            "ORDER BY id" + tx.board_lock,
-            src_id,
-            dst_id,
-        )
-        if not any(int(r["member_id"]) == src_id for r in found):
-            return
-        carriers = {int(r["bundled_into"]) for r in found if r["state"] == "bundled"}
-        by_post: dict[int, list[dict[str, Any]]] = {}
-        for row in found:
-            by_post.setdefault(int(row["post_seq"]), []).append(row)
-        shared = [
-            seq
-            for seq, group in by_post.items()
-            if len(group) > 1 and any(int(r["member_id"]) == src_id for r in group)
-        ]
-        addressed: dict[int, set[int]] = {}
-        if shared:
-            marks = ", ".join("?" for _ in shared)
-            for p in await tx.fetch(
-                "SELECT seq, to_addresses FROM board_posts "  # noqa: S608
-                f"WHERE kind = 'handoff' AND seq IN ({marks})",
-                *shared,
-            ):
-                addressed[int(p["seq"])] = _addressed_ids(p["to_addresses"])
-        state_rank = {"owed": 0, "bundled": 1, "queued": 2}
-        now = self.now()
-        bundles: dict[int, list[dict[str, Any]]] = {}
-        for row in found:
-            if row["state"] == "bundled":
-                bundles.setdefault(int(row["bundled_into"]), []).append(row)
-
-        def pinned(row: dict[str, Any]) -> bool:
-            return row["state"] == "bundled" or int(row["id"]) in carriers
-
-        def leased(row: dict[str, Any]) -> bool:
-            until = as_datetime(row["leased_until"])
-            return until is not None and until > now
-
-        cancel: list[int] = []
-        fold: list[tuple[int, int]] = []  # (bundled row, carrier it now rides on)
-        park: list[tuple[int, datetime]] = []  # (carrier, lease until its sweep)
-        for seq in shared:
-            group = by_post[seq]
-            to_ids = addressed.get(seq, set())
-
-            def rank(row: dict[str, Any], to_ids: set[int] = to_ids) -> tuple[int, ...]:
-                return (
-                    0 if row["state"] == "owed" and int(row["ack_id"]) in to_ids else 1,
-                    state_rank[row["state"]],
-                    0 if pinned(row) else 1,
-                    0 if int(row["member_id"]) == src_id else 1,
-                    int(row["id"]),
-                )
-
-            owed = [r for r in group if r["state"] == "owed"]
-            if len(owed) < 2:
-                survivor = min(group, key=rank)
-                cancel.extend(int(r["id"]) for r in group if r is not survivor and not pinned(r))
-                continue
-            # Several owed copies of one post (a carrier among them): the session
-            # gets ONE. An in-flight copy is kept, else the best-ranked one.
-            keep = min(owed, key=lambda r: (0 if leased(r) else 1, *rank(r)))
-            fold_ok = not leased(keep)
-            carried = {int(b["post_seq"]) for b in bundles.get(int(keep["id"]), [])}
-            for other in owed:
-                if other is keep:
-                    continue
-                rest: list[dict[str, Any]] = []
-                for b in bundles.get(int(other["id"]), []):
-                    # keep already advertises this post: the duplicate goes
-                    if int(b["post_seq"]) in carried:
-                        cancel.append(int(b["id"]))
-                    else:
-                        rest.append(b)
-                if not rest:
-                    cancel.append(int(other["id"]))
-                elif fold_ok and not leased(other):
-                    # Neither copy is out with a sender, so keep's next
-                    # notification can advertise other's bundle instead.
-                    fold.extend((int(b["id"]), int(keep["id"])) for b in rest)
-                    carried.update(int(b["post_seq"]) for b in rest)
-                    cancel.append(int(other["id"]))
-                else:
-                    # keep is in flight and its notification cannot grow (an ack
-                    # would settle rows it never advertised). Park other: never
-                    # handed out again, still owed so its ack key resolves, and
-                    # swept to the digest with its bundle.
-                    created = as_datetime(other["created_at"]) or now
-                    park.append((int(other["id"]), created + OWED_TO_DIGEST))
-            cancel.extend(int(r["id"]) for r in group if r["state"] != "owed" and not pinned(r))
-        if cancel:
-            marks = ", ".join("?" for _ in cancel)
-            await tx.execute(
-                "UPDATE board_pushes SET state = 'cancelled', bundled_into = NULL "  # noqa: S608
-                f"WHERE id IN ({marks})",
-                *cancel,
-            )
-        for row_id, carrier in fold:
-            await tx.execute(
-                "UPDATE board_pushes SET bundled_into = ? WHERE id = ?", carrier, row_id
-            )
-        for row_id, until in park:
-            await tx.execute("UPDATE board_pushes SET leased_until = ? WHERE id = ?", until, row_id)
-        # Handed-out rows keep their ack key; queued rows were never handed out
-        # and simply become dst's.
         await tx.execute(
-            f"UPDATE board_pushes SET origin_member_id = {_ACK_KEY}, member_id = ? "
-            "WHERE member_id = ? AND state IN ('owed', 'bundled')",
-            dst_id,
-            src_id,
-        )
-        await tx.execute(
-            "UPDATE board_pushes SET member_id = ? WHERE member_id = ? AND state = 'queued'",
+            f"UPDATE board_pushes SET state = 'digest', bundled_into = NULL, "
+            f"origin_member_id = {_ACK_KEY}, member_id = ? "
+            "WHERE member_id = ? AND state IN ('owed', 'queued', 'bundled')",
             dst_id,
             src_id,
         )
@@ -1628,8 +1500,8 @@ class BoardEngine:
         """A failed carrier delivered nothing, so it gives back its 15-min reservation.
 
         Only when the reservation is this carrier's own, identified by push id
-        (board_members.last_push_id), never by timestamp: a push moved here by a
-        reclaim shares the surviving row's timestamp but never set its window.
+        (board_members.last_push_id), never by timestamp: a push re-homed here by
+        a reclaim (origin_member_id set) never set this row's window.
         A reservation from before last_push_id existed (NULL) falls back to the
         timestamp, for a carrier that was never moved.
         """

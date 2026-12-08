@@ -788,54 +788,6 @@ async def test_transfer_by_name_refuses_an_expired_member(board, db, clock):
     assert await _owner_uuid(db, "hb") == member["session_uuid"]
 
 
-async def test_owner_reclaim_by_a_member_keeps_its_pending_pushes(board, db, clock):
-    """F2: reclaiming the owner row moves the member row's pending pushes, deduplicated."""
-    owner = make_caller("config", ref="c0nf19")
-    peer = make_caller("peer", ref="p1")
-    await board.board_register(caller=peer)
-    await open_board(board, owner, "cfg", [{"name": "peer"}], mode="later")
-    assert (await board.board_join(caller=peer, slug="cfg"))["status"] == "success"
-    (owner_row,) = await _member_ids(db, owner)
-    clock.advance(minutes=1)
-    # the /clear'd owner first joins under a scratch name, as a plain member
-    scratch = {"session_uuid": make_caller("x")["session_uuid"], "session_name": "scratch"}
-    assert (await board.board_join(caller=scratch, slug="cfg"))["status"] == "success"
-    (own_row,) = await _member_ids(db, scratch)
-    update = await post(board, peer, slug="cfg", kind="update", summary="both get this")
-    handoff = await post(
-        board, peer, slug="cfg", kind="handoff", summary="yours", to=[{"name": "scratch"}]
-    )
-    assert handoff["status"] == "success", handoff
-    clock.advance(minutes=1)
-    # now it takes its old name back and reclaims the board
-    reclaimed = {**owner, "session_uuid": scratch["session_uuid"]}
-    assert (await board.board_join(caller=reclaimed, slug="cfg"))["status"] == "success"
-    assert await _member_ids(db, reclaimed) == [owner_row]
-    assert await _owner_uuid(db, "cfg") == reclaimed["session_uuid"]
-
-    pending = await rows(
-        db,
-        "SELECT post_seq, member_id, state FROM board_pushes "
-        "WHERE state IN ('owed', 'queued', 'bundled') AND member_id IN (?, ?)",
-        owner_row,
-        own_row,
-    )
-    by_post = sorted((p["post_seq"], p["member_id"], p["state"]) for p in pending)
-    # one pending delivery per post, all on the surviving row; the handoff stays urgent
-    assert by_post == [
-        (update["seq"], owner_row, "owed"),
-        (handoff["seq"], owner_row, "owed"),
-    ], by_post
-    clock.advance(minutes=11)
-    owed = (await board.board_owed(caller=peer))["owed"]
-    # member_id is the delivery's ack key: the row it was created for (own_row)
-    lines = {o["seq"]: o for o in owed if o["session_uuid"] == reclaimed["session_uuid"]}
-    assert lines[handoff["seq"]]["member_id"] == own_row
-    assert lines[handoff["seq"]]["line"].startswith(ACTION_PREFIX)
-    acked = await board.board_mark_pushed(caller=peer, seq=handoff["seq"], sent=[own_row])
-    assert acked["sent"] == 1, acked
-
-
 async def _reclaim_setup(board, db, clock):
     """Owner row (config) and the /clear'd owner's scratch member row on board 'cfg'."""
     owner = make_caller("config", ref="c0nf19")
@@ -861,91 +813,194 @@ async def _reclaim(board, clock, owner, scratch):
 _TO_BOTH = [{"name": "scratch"}, {"name": "config", "ref": "c0nf19"}]
 
 
-async def _push_rows(db, seq):
+_PUSH_COLS = (
+    "SELECT id, post_seq, member_id, origin_member_id, state, bundled_into, leased_until, "
+    "sent_at FROM board_pushes"
+)
+
+
+async def _push_snapshot(db, where="", *args):
+    return await rows(db, _PUSH_COLS + where + " ORDER BY id", *args)
+
+
+async def _member_snapshot(db):
     return await rows(
-        db, "SELECT id, state, bundled_into FROM board_pushes WHERE post_seq = ? ORDER BY id", seq
+        db,
+        "SELECT id, session_uuid, last_read_seq, last_pushed_at, last_push_id "
+        "FROM board_members ORDER BY id",
     )
 
 
-async def test_reclaim_never_reparents_bundles_onto_a_handed_out_carrier(board, db, clock):
-    """G1: an ack of the owner row's carrier marks only what its notification carried."""
-    owner, peer, scratch, owner_row, own_row = await _reclaim_setup(board, db, clock)
-    p0 = await post(board, peer, slug="cfg", kind="update", summary="p0")
-    # scratch's window stays reserved; the owner row's is released by the failure
-    await board.board_mark_pushed(caller=peer, seq=p0["seq"], sent=[own_row], failed=[owner_row])
-    clock.advance(minutes=1)
-    p1 = await post(board, peer, slug="cfg", kind="update", summary="p1")
-    await board.board_mark_pushed(caller=peer, seq=p1["seq"], sent=[owner_row])
-    p2 = await post(board, peer, slug="cfg", kind="handoff", summary="p2", to=_TO_BOTH)
-    assert p2["status"] == "success", p2
-    by_member = {t["member_id"]: t["line"] for t in p2["push_to"]}
-    assert "queued" not in by_member[owner_row]  # this notification carried p1 for nobody
-    assert "queued" in by_member[own_row]
-    await _reclaim(board, clock, owner, scratch)
-    await board.board_mark_pushed(caller=peer, seq=p2["seq"], sent=[owner_row])
-    states = sorted(r["state"] for r in await _push_rows(db, p1["seq"]))
-    assert states == ["bundled", "sent"], states  # scratch's p1 is still in flight
-    out = await board.board_mark_pushed(caller=peer, seq=p2["seq"], sent=[own_row])
-    assert out["sent"] == 1, out
-    states = sorted(r["state"] for r in await _push_rows(db, p1["seq"]))
-    assert states == ["sent", "sent"], states
+async def _pending_mix(board, db, clock):
+    """Scratch's member row holds one push in every unsettled state before the reclaim.
 
-
-async def test_reclaim_never_leaves_a_carrier_pointing_at_a_cancelled_row(board, db, clock):
-    """G2: a cancelled row has no bundled_into, and every bundled row's carrier is owed."""
+    At t0+12 (after _reclaim) scratch's row holds p0 owed with its lease ended,
+    p1 bundled into p2, p2 an owed carrier leased until t0+21, and p3 queued.
+    The owner row holds p0 sent, p1 bundled into its own p2 carrier (leased
+    until t0+21), and p3 queued.
+    """
     owner, peer, scratch, owner_row, own_row = await _reclaim_setup(board, db, clock)
+    t0 = clock()
     p0 = await post(board, peer, slug="cfg", kind="update", summary="p0")
-    await board.board_mark_pushed(caller=peer, seq=p0["seq"], sent=[own_row, owner_row])
+    assert sorted(t["member_id"] for t in p0["push_to"]) == sorted([owner_row, own_row]), p0
+    await board.board_mark_pushed(caller=peer, seq=p0["seq"], sent=[owner_row])
     clock.advance(minutes=1)
     p1 = await post(board, peer, slug="cfg", kind="update", summary="p1")
     assert p1["coalesced_count"] == 2, p1
-    p2 = await post(board, peer, slug="cfg", kind="handoff", summary="p2", to=_TO_BOTH)
+    clock.advance(minutes=10)  # p0's lease to its post result has ended
+    p2 = await post(
+        board, peer, slug="cfg", kind="handoff", summary="p2", to=_TO_BOTH, idempotency_key="k2"
+    )
     assert p2["status"] == "success", p2
+    p3 = await post(board, peer, slug="cfg", kind="update", summary="p3")
+    assert p3["coalesced_count"] == 2, p3
+    seqs = {k: v["seq"] for k, v in (("p0", p0), ("p1", p1), ("p2", p2), ("p3", p3))}
+    return owner, peer, scratch, owner_row, own_row, seqs, t0
+
+
+def _mine(owed, session_uuid):
+    return [o for o in owed if o["session_uuid"] == session_uuid]
+
+
+async def test_reclaim_sends_every_pending_push_of_the_old_row_to_the_digest(board, db, clock):
+    """(a) queued, owed, leased and bundled rows end in 'digest'; nothing offers them again."""
+    owner, peer, scratch, owner_row, own_row, seqs, t0 = await _pending_mix(board, db, clock)
+    mine_before = await _push_snapshot(db, " WHERE member_id = ?", own_row)
+    assert sorted(r["state"] for r in mine_before) == ["bundled", "owed", "owed", "queued"]
+    reclaimed = await _reclaim(board, clock, owner, scratch)
+    assert await _member_ids(db, reclaimed) == [owner_row]
+    assert await _push_snapshot(db, " WHERE member_id = ?", own_row) == []
+    moved = await _push_snapshot(db, " WHERE origin_member_id = ?", own_row)
+    assert [r["id"] for r in moved] == [r["id"] for r in mine_before]
+    for r in moved:
+        assert r["state"] == "digest", r
+        assert r["member_id"] == owner_row, r
+        assert r["bundled_into"] is None, r
+    # the lease boundary (claim's <=), p0's sweep boundary (sweep's <), and past both
+    for minutes in (12, 21, 30, 31, 42):
+        clock.t = t0 + timedelta(minutes=minutes)
+        replay = await post(
+            board, peer, slug="cfg", kind="handoff", summary="p2", to=_TO_BOTH, idempotency_key="k2"
+        )
+        assert replay["replayed"] is True, replay
+        assert own_row not in [t["member_id"] for t in replay["push_to"]], (minutes, replay)
+        owed = (await board.board_owed(caller=peer))["owed"]
+        assert own_row not in [o["member_id"] for o in owed], (minutes, owed)
+        assert await _push_snapshot(db, " WHERE origin_member_id = ?", own_row) == moved
+
+
+async def test_reclaimed_pushes_reach_the_session_through_its_digest(board, db, clock):
+    """(b) the posts behind them show as unread in board_digest until they are read.
+
+    board_join itself reads up to 20 posts (those were seen), so 20 more queued
+    posts make sure some of the reclaimed rows' posts are still unread after it.
+    """
+    owner, peer, scratch, owner_row, own_row, seqs, _ = await _pending_mix(board, db, clock)
+    fillers = [
+        (await post(board, peer, slug="cfg", kind="update", summary=f"f{i}"))["seq"]
+        for i in range(20)
+    ]
+    clock.advance(minutes=1)
+    reclaimed = {**owner, "session_uuid": scratch["session_uuid"]}
+    joined = await board.board_join(caller=reclaimed, slug="cfg")
+    assert joined["status"] == "success", joined
+    seen = {p["seq"] for p in joined["posts"]}
+    assert set(seqs.values()) <= seen, joined
+    unread = [s for s in fillers if s not in seen]
+    assert unread, seen
+    moved = await _push_snapshot(db, " WHERE origin_member_id = ?", own_row)
+    assert set(unread) <= {r["post_seq"] for r in moved if r["state"] == "digest"}
+    digest = (await board.board_digest(session_uuid=reclaimed["session_uuid"]))["digest"]
+    assert f'- cfg: {len(unread)} unread, last update "f19"' in digest, digest
+    # the author is not told it owes a push the digest now covers
+    theirs = (await board.board_digest(session_uuid=peer["session_uuid"]))["digest"]
+    assert f"post {seqs['p0']}:" not in theirs, theirs
+    # once read, they were seen
+    await board.board_read(caller=reclaimed, slug="cfg", limit=100)
+    digest = (await board.board_digest(session_uuid=reclaimed["session_uuid"]))["digest"]
+    assert "- cfg: " not in digest, digest
+
+
+async def test_late_acks_on_reclaimed_pushes_change_nothing(board, db, clock):
+    """(c) success and failure acks are accepted but touch no throttle or owner-gone state."""
+    owner, peer, scratch, owner_row, own_row, seqs, _ = await _pending_mix(board, db, clock)
     await _reclaim(board, clock, owner, scratch)
-    dangling = await rows(
-        db,
-        "SELECT id FROM board_pushes WHERE state = 'cancelled' AND bundled_into IS NOT NULL",
-    )
-    assert dangling == []
-    orphans = await rows(
-        db,
-        "SELECT b.id FROM board_pushes b JOIN board_pushes c ON c.id = b.bundled_into "
-        "WHERE b.state = 'bundled' AND c.state <> 'owed'",
-    )
-    assert orphans == []
-    clock.advance(minutes=11)
-    owed = (await board.board_owed(caller=peer))["owed"]
-    assert owed, owed
-    for o in owed:
-        assert "+2 queued" not in o["line"], o["line"]
-    for o in owed:
+    pushes = await _push_snapshot(db)
+    members = await _member_snapshot(db)
+    for seq in seqs.values():
+        for kw in ({"sent": [own_row]}, {"failed": [own_row]}):
+            out = await board.board_mark_pushed(caller=peer, seq=seq, **kw)
+            assert out["status"] == "success", out
+            assert (out["sent"], out["failed"]) == (0, 0), out
+    assert await _push_snapshot(db) == pushes
+    assert await _member_snapshot(db) == members
+    theirs = (await board.board_digest(session_uuid=peer["session_uuid"]))["digest"]
+    assert "owner gone" not in theirs, theirs
+
+
+async def test_reclaim_leaves_the_surviving_rows_own_pushes_to_deliver(board, db, clock):
+    """(d) the owner row's pending pushes are untouched and still deliver normally."""
+    owner, peer, scratch, owner_row, own_row, seqs, t0 = await _pending_mix(board, db, clock)
+    before = await _push_snapshot(db, " WHERE member_id = ?", owner_row)
+    reclaimed = await _reclaim(board, clock, owner, scratch)
+    after = await _push_snapshot(db, " WHERE member_id = ? AND origin_member_id IS NULL", owner_row)
+    assert after == before
+    clock.t = t0 + timedelta(minutes=30)  # p2's lease and the 15-min window have ended
+    mine = _mine((await board.board_owed(caller=peer))["owed"], reclaimed["session_uuid"])
+    assert sorted((o["seq"], o["member_id"]) for o in mine) == [
+        (seqs["p2"], owner_row),
+        (seqs["p3"], owner_row),
+    ], mine
+    (handoff,) = [o for o in mine if o["seq"] == seqs["p2"]]
+    assert handoff["line"].startswith(ACTION_PREFIX), handoff
+    assert f"(+1 queued: seq {seqs['p1']};" in handoff["line"], handoff
+    for o in mine:
         out = await board.board_mark_pushed(caller=peer, seq=o["seq"], sent=[o["member_id"]])
         assert out["sent"] == 1, (o, out)
-    left = await rows(
-        db, "SELECT id FROM board_pushes WHERE state IN ('owed', 'queued', 'bundled')"
+    left = await _push_snapshot(
+        db, " WHERE member_id = ? AND state IN ('owed', 'queued', 'bundled')", owner_row
     )
     assert left == []
+    (p1,) = await _push_snapshot(
+        db,
+        " WHERE post_seq = ? AND member_id = ? AND origin_member_id IS NULL",
+        seqs["p1"],
+        owner_row,
+    )
+    assert p1["state"] == "sent", p1
 
 
-async def test_reclaim_keeps_the_ack_of_an_in_flight_push(board, db, clock):
-    """G3: the hand-out's member_id still acks a push moved by the reclaim."""
-    owner, peer, scratch, owner_row, own_row = await _reclaim_setup(board, db, clock)
-    p0 = await post(board, peer, slug="cfg", kind="update", summary="p0")
-    # the owner row's window stays reserved; scratch's is released by the failure
-    await board.board_mark_pushed(caller=peer, seq=p0["seq"], sent=[owner_row], failed=[own_row])
-    clock.advance(minutes=1)
-    p1 = await post(board, peer, slug="cfg", kind="update", summary="p1")
-    handed = [t for t in p1["push_to"] if t["member_id"] == own_row]
-    assert len(handed) == 1, p1
+async def test_a_second_reclaim_is_harmless(board, db, clock):
+    """(e) a later reclaim sends only its own row's pushes to the digest; a repeat is a no-op."""
+    owner, peer, scratch, owner_row, own_row, seqs, t0 = await _pending_mix(board, db, clock)
     await _reclaim(board, clock, owner, scratch)
-    out = await board.board_mark_pushed(caller=peer, seq=p1["seq"], sent=[own_row])
-    assert out["sent"] == 1, out
-    clock.advance(minutes=11)
+    first = await _push_snapshot(db)
+    clock.advance(minutes=1)
+    scratch2 = {"session_uuid": make_caller("y")["session_uuid"], "session_name": "scratch2"}
+    assert (await board.board_join(caller=scratch2, slug="cfg"))["status"] == "success"
+    (own_row2,) = await _member_ids(db, scratch2)
+    p4 = await post(board, peer, slug="cfg", kind="update", summary="p4")
+    assert [t["member_id"] for t in p4["push_to"]] == [own_row2], p4
+    reclaimed2 = await _reclaim(board, clock, owner, scratch2)
+    assert await _member_ids(db, reclaimed2) == [owner_row]
+    assert await _owner_uuid(db, "cfg") == reclaimed2["session_uuid"]
+    ids = [r["id"] for r in first]
+    marks = ", ".join("?" for _ in ids)
+    assert await _push_snapshot(db, f" WHERE id IN ({marks})", *ids) == first
+    (moved,) = await _push_snapshot(db, " WHERE origin_member_id = ?", own_row2)
+    assert (moved["post_seq"], moved["state"], moved["member_id"]) == (
+        p4["seq"],
+        "digest",
+        owner_row,
+    ), moved
+    second = await _push_snapshot(db)
+    members = await _member_snapshot(db)
+    await board.board_join(caller=reclaimed2, slug="cfg")
+    assert await _push_snapshot(db) == second
+    assert await _member_snapshot(db) == members
+    clock.t = t0 + timedelta(minutes=30)
     owed = (await board.board_owed(caller=peer))["owed"]
-    assert [o for o in owed if o["seq"] == p1["seq"]] == []
-    # the delivery key is unchanged by the move
-    states = {r["id"]: r["state"] for r in await _push_rows(db, p1["seq"])}
-    assert states[int(handed[0]["delivery_key"].rsplit("-", 1)[1])] == "sent"
+    assert not {own_row, own_row2} & {o["member_id"] for o in owed}, owed
 
 
 async def test_reclaim_never_rewrites_settled_handoff_history(board, db, clock):
@@ -954,7 +1009,7 @@ async def test_reclaim_never_rewrites_settled_handoff_history(board, db, clock):
     hand = await post(board, peer, slug="cfg", kind="handoff", summary="both", to=_TO_BOTH)
     assert hand["status"] == "success", hand
     await board.board_mark_pushed(caller=peer, seq=hand["seq"], sent=[own_row, owner_row])
-    # something still pending for scratch, so the reclaim has pushes to move
+    # something still pending for scratch, so the reclaim has pushes to send to the digest
     later = await post(board, peer, slug="cfg", kind="update", summary="later")
     assert later["coalesced_count"] == 2, later
     before = await rows(db, "SELECT to_addresses FROM board_posts WHERE seq = ?", hand["seq"])
@@ -964,104 +1019,6 @@ async def test_reclaim_never_rewrites_settled_handoff_history(board, db, clock):
     read = await board.board_read(caller=peer, slug="cfg")
     (view,) = [p for p in read["posts"] if p["seq"] == hand["seq"]]
     assert sorted(a["member_id"] for a in view["to"]) == sorted([own_row, owner_row])
-
-
-async def _two_carriers(board, db, clock):
-    """Both rows hold a carrier copy of one handoff; the owner row's bundles more.
-
-    The owner row bundles p1a, p1 and p1c; scratch's row (joined later) bundles
-    only p1c. Returns the setup plus the post seqs.
-    """
-    owner = make_caller("config", ref="c0nf19")
-    peer = make_caller("peer", ref="p1")
-    await board.board_register(caller=peer)
-    await open_board(board, owner, "cfg", [{"name": "peer"}], mode="later")
-    assert (await board.board_join(caller=peer, slug="cfg"))["status"] == "success"
-    (owner_row,) = await _member_ids(db, owner)
-    p0 = await post(board, peer, slug="cfg", kind="update", summary="p0")
-    await board.board_mark_pushed(caller=peer, seq=p0["seq"], sent=[owner_row])
-    clock.advance(minutes=1)
-    p1a = await post(board, peer, slug="cfg", kind="update", summary="p1a")
-    scratch = {"session_uuid": make_caller("x")["session_uuid"], "session_name": "scratch"}
-    assert (await board.board_join(caller=scratch, slug="cfg"))["status"] == "success"
-    (own_row,) = await _member_ids(db, scratch)
-    p1 = await post(board, peer, slug="cfg", kind="update", summary="p1")
-    await board.board_mark_pushed(caller=peer, seq=p1["seq"], sent=[own_row])
-    p1c = await post(board, peer, slug="cfg", kind="update", summary="p1c")
-    assert p1c["coalesced_count"] == 2, p1c
-    p2 = await post(board, peer, slug="cfg", kind="handoff", summary="p2", to=_TO_BOTH)
-    by_member = {t["member_id"]: t["line"] for t in p2["push_to"]}
-    assert "+3 queued" in by_member[owner_row], by_member
-    assert "+1 queued" in by_member[own_row], by_member
-    seqs = {"p1a": p1a["seq"], "p1": p1["seq"], "p1c": p1c["seq"], "p2": p2["seq"]}
-    return owner, peer, scratch, owner_row, own_row, seqs
-
-
-async def _pending_on(db, member_id):
-    return await rows(
-        db,
-        "SELECT id, post_seq, state FROM board_pushes "
-        "WHERE member_id = ? AND state IN ('owed', 'queued', 'bundled') ORDER BY id",
-        member_id,
-    )
-
-
-async def test_reclaim_folds_two_free_carriers_of_one_handoff(board, db, clock):
-    """H1: two unleased carriers of one post merge; the session is offered it once."""
-    owner, peer, scratch, owner_row, own_row, seqs = await _two_carriers(board, db, clock)
-    clock.advance(minutes=11)  # both post-result leases have ended
-    reclaimed = await _reclaim(board, clock, owner, scratch)
-    owed = (await board.board_owed(caller=peer))["owed"]
-    mine = [o for o in owed if o["session_uuid"] == reclaimed["session_uuid"]]
-    assert [o["seq"] for o in mine] == [seqs["p2"]], mine
-    queued = ", ".join(str(seqs[k]) for k in ("p1a", "p1", "p1c"))
-    assert f"(+3 queued: seq {queued};" in mine[0]["line"], mine[0]["line"]
-    out = await board.board_mark_pushed(caller=peer, seq=seqs["p2"], sent=[mine[0]["member_id"]])
-    assert out["sent"] == 1, out
-    assert await _pending_on(db, owner_row) == []
-
-
-async def test_reclaim_parks_a_free_carrier_behind_an_in_flight_copy(board, db, clock):
-    """H1: with one copy in flight the other is never offered again, yet still acks."""
-    owner, peer, scratch, owner_row, own_row, seqs = await _two_carriers(board, db, clock)
-    clock.advance(minutes=11)
-    # scratch's copy has just been handed out again (board_owed): it is in flight
-    async with db.board_tx() as tx:
-        await tx.execute(
-            "UPDATE board_pushes SET leased_until = ? WHERE post_seq = ? AND member_id = ?",
-            clock() + timedelta(minutes=5),
-            seqs["p2"],
-            own_row,
-        )
-    reclaimed = await _reclaim(board, clock, owner, scratch)
-
-    def mine(owed):
-        return [o for o in owed if o["session_uuid"] == reclaimed["session_uuid"]]
-
-    assert mine((await board.board_owed(caller=peer))["owed"]) == []
-    clock.advance(minutes=5)  # the in-flight hand-out's lease has ended
-    again = mine((await board.board_owed(caller=peer))["owed"])
-    assert [(o["seq"], o["member_id"]) for o in again] == [(seqs["p2"], own_row)], again
-    out = await board.board_mark_pushed(caller=peer, seq=seqs["p2"], sent=[own_row])
-    assert out["sent"] == 1, out
-    # the parked copy's original hand-out can still ack it, settling its bundle
-    late = await board.board_mark_pushed(caller=peer, seq=seqs["p2"], sent=[owner_row])
-    assert late["sent"] == 1, late
-    assert await _pending_on(db, owner_row) == []
-
-
-async def test_failed_moved_push_keeps_the_survivors_throttle(board, db, clock):
-    """H2: only the push that reserved a member's window may release it."""
-    owner, peer, scratch, owner_row, own_row = await _reclaim_setup(board, db, clock)
-    p0 = await post(board, peer, slug="cfg", kind="update", summary="p0")
-    await board.board_mark_pushed(caller=peer, seq=p0["seq"], sent=[owner_row])
-    await _reclaim(board, clock, owner, scratch)
-    out = await board.board_mark_pushed(caller=peer, seq=p0["seq"], failed=[own_row])
-    assert out["failed"] == 1, out
-    (member,) = await rows(db, "SELECT last_pushed_at FROM board_members WHERE id = ?", owner_row)
-    assert member["last_pushed_at"] is not None
-    nxt = await post(board, peer, slug="cfg", kind="update", summary="inside the window")
-    assert nxt["coalesced_count"] == 1, nxt
 
 
 async def test_concurrent_pg_migrators_backfill_once(db):

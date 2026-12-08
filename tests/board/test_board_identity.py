@@ -1162,6 +1162,28 @@ async def test_drop_superseded_removes_nothing_when_the_caller_has_no_claim_on_t
     assert await _member_ids(db, worker)
 
 
+async def test_join_that_rebinds_a_row_leaves_no_stray_name_only_invite(board, db, clock):
+    """A name-only reinvite of a rebound member must not wait for a later same-name register."""
+    owner = make_caller("lead")
+    member = make_caller("helper", ref="h1")
+    await board.board_register(caller=member)
+    await open_board(board, owner, "inv", [{"name": "helper"}], mode="later")
+    assert (await board.board_join(caller=member, slug="inv"))["status"] == "success"
+    clock.advance(days=4)  # the member's claim expires
+    out = await board.board_invite(caller=owner, slug="inv", invitees=[{"name": "helper"}])
+    assert out["status"] == "success", out
+    assert await _invited_uuid(db, "inv") == [None]
+    clock.advance(minutes=1)
+    restarted = {**member, "session_uuid": make_caller("x")["session_uuid"]}
+    assert (await board.board_join(caller=restarted, slug="inv"))["status"] == "success"
+    clock.advance(minutes=1)
+    other = make_caller("helper", ref="h2")
+    out = await board.board_register(caller=other)
+    assert out["resolved"] == [], out
+    left = await rows(db, "SELECT id FROM board_members WHERE session_uuid IS NULL")
+    assert left == []
+
+
 async def test_concurrent_pg_migrators_backfill_once(db):
     """R7 (PG): a second migrator waits on the lock and then skips the backfill."""
     _pg_only(db)

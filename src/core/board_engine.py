@@ -1029,6 +1029,10 @@ class BoardEngine:
                 )
                 if rebound is not None:
                     member = rebound
+                    # The name is a member now: an unresolved invite of it would
+                    # wait for a later same-name register (as register's own
+                    # terminal cleanup removes it).
+                    await self._remove_unresolved_invites(tx, board["id"], c)
             if member is not None and member["role"] == "invited":
                 await tx.execute(
                     "UPDATE board_members SET role = 'member', joined_at = ? WHERE id = ?",
@@ -1235,6 +1239,21 @@ class BoardEngine:
         for row in old:
             await self._remove_member(tx, row["id"])
         return True
+
+    async def _remove_unresolved_invites(
+        self, tx: BoardTx, board_id: int, caller: BoardCaller
+    ) -> None:
+        """Delete this board's unresolved invites the caller's stored claim would match."""
+        me = await self._stored_claim(tx, caller)
+        if me is None:
+            return
+        ref_sql, ref_args = self._invite_ref_clause(me["session_ref"], "invite_ref")
+        sql = (
+            "SELECT id FROM board_members WHERE board_id = ? "
+            "AND session_uuid IS NULL AND invite_name = ?" + ref_sql + " ORDER BY id"
+        )
+        for row in await tx.fetch(sql + tx.board_lock, board_id, caller.session_name, *ref_args):
+            await self._remove_member(tx, row["id"])
 
     async def _claim_unresolved_invite(
         self, tx: BoardTx, board: dict[str, Any], caller: BoardCaller, now: datetime

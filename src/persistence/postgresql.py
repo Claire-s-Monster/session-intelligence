@@ -83,6 +83,22 @@ _FINGERPRINT_INSERT = (
 
 # Idempotent migrations and backfills for existing databases, run in order after
 # SCHEMA. Both the slow path and the schema fingerprint consume this tuple.
+# Takes a transaction-scoped advisory lock before the column check: two
+# concurrent migrators would otherwise both see the column missing, and the
+# second (its ADD COLUMN IF NOT EXISTS a no-op) would backfill rows an older
+# writer inserted with a NULL claim after the first one committed. Under the
+# lock the second's check runs on a fresh snapshot and finds the column.
+_BOARD_NAME_SEEN_MIGRATION = (
+    "DO $$ BEGIN "
+    "PERFORM pg_advisory_xact_lock(hashtext('board_sessions.name_seen_at')); "
+    "IF NOT EXISTS (SELECT 1 FROM information_schema.columns "
+    "WHERE table_schema = current_schema() AND table_name = 'board_sessions' "
+    "AND column_name = 'name_seen_at') THEN "
+    "ALTER TABLE board_sessions ADD COLUMN IF NOT EXISTS name_seen_at TIMESTAMPTZ; "
+    "UPDATE board_sessions SET name_seen_at = last_seen_at WHERE name_seen_at IS NULL; "
+    "END IF; END $$"
+)
+
 _MIGRATIONS = (
     "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS session_name TEXT",
     "CREATE INDEX IF NOT EXISTS idx_sessions_session_name "
@@ -133,6 +149,17 @@ _MIGRATIONS = (
     "ALTER TABLE board_pushes ADD COLUMN IF NOT EXISTS bundled_into BIGINT",
     # Delivery lease: one hand-out of an owed push at a time.
     "ALTER TABLE board_pushes ADD COLUMN IF NOT EXISTS leased_until TIMESTAMPTZ",
+    # Ack key of a push moved by an owner reclaim: the member row it was created for.
+    "ALTER TABLE board_pushes ADD COLUMN IF NOT EXISTS origin_member_id BIGINT",
+    # The push that set a member's throttle reservation (last_pushed_at): only a
+    # failed ack of that push gives the reservation back.
+    "ALTER TABLE board_members ADD COLUMN IF NOT EXISTS last_push_id BIGINT",
+    # Name claim time: set only by calls that carry the caller's name, never by
+    # the uuid-only digest heartbeat, so a stale name cannot stay live. Existing
+    # rows are backfilled from last_seen_at ONCE, when the column is added: name
+    # resolution never falls back to last_seen_at, so later heartbeats cannot
+    # revive an expired claim.
+    _BOARD_NAME_SEEN_MIGRATION,
 )
 
 

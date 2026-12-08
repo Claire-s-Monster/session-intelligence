@@ -16,7 +16,9 @@ CALLER_SCHEMA: dict[str, Any] = {
     "type": "object",
     "description": (
         "Who is calling. session_uuid comes from the environment, session_name and "
-        "session_ref from the ListAgents header. Each call refreshes the registry row."
+        "session_ref from the ListAgents header. Always pass your CURRENT name and ref, "
+        "never a cached caller: each call sets this uuid's registry row to them (a renamed "
+        "session drops the ref it had under its old name) and re-claims the name."
     ),
     "properties": {
         "session_uuid": {"type": "string"},
@@ -29,7 +31,12 @@ CALLER_SCHEMA: dict[str, Any] = {
 
 ADDRESS_SCHEMA: dict[str, Any] = {
     "type": "object",
-    "description": "A ListAgents name, plus ref only when two live sessions share the name",
+    "description": (
+        "A ListAgents name, plus ref when two live sessions share the name. Only sessions "
+        "that claimed the name in the last 3 days count, and a newer claim of the same "
+        "name+ref (e.g. after /clear) supersedes an older uuid's. With ref, name+ref must "
+        "match; ambiguous_address only when different refs remain."
+    ),
     "properties": {"name": {"type": "string"}, "ref": {"type": "string"}},
     "required": ["name"],
 }
@@ -49,7 +56,7 @@ _ERRORS = (
     "Errors return status=error with a `code` (non-exhaustive): invalid_caller, "
     "invalid_params, invalid_kind, invalid_refs, unknown_board, unknown_post, "
     "unknown_address, board_closed, not_member, not_owner, not_author, already_owner, "
-    "owner_must_transfer, not_needs_user, slug_taken, over_length, ambiguous_address."
+    "owner_must_transfer, not_needs_user, slug_taken, over_length, ambiguous_address, stale_member."
 )
 
 _CALLER_EX = {"session_uuid": "0a1b2c3d-0000-4000-8000-000000000001", "session_name": "event-bus"}
@@ -82,8 +89,16 @@ def build_board_registry(
     r["board_register"] = _tool(
         wrap,
         engine.board_register,
-        "Round-table board: register this session's name/ref and resolve pending invites. "
-        + _ERRORS,
+        "Round-table board: register this session's name/ref, resolve pending invites and "
+        "restore membership after /clear or a restart. A member row held by an older uuid "
+        "with the same name is rebound to this uuid (member id, read cursor and pending "
+        "pushes kept) when this uuid's stored ref does not conflict (both null, equal, or "
+        "the old one null) and its name claim is strictly newer. Never moves an owner row "
+        "or the board's owner: a /clear'd owner reclaims its board with board_join on that "
+        "slug (or board_transfer_owner). Returns "
+        "{session_uuid, resolved: [slugs whose invites resolved], rebound: [slugs whose "
+        "rows were rebound], merged: [slugs where old rows were folded into this uuid's "
+        "existing row, furthest read cursor kept]}. " + _ERRORS,
         caller,
         ["caller"],
         [{"caller": _CALLER_EX}],
@@ -127,8 +142,11 @@ def build_board_registry(
     r["board_join"] = _tool(
         wrap,
         engine.board_join,
-        "Round-table board: join an open board (accepts an invite or joins fresh). "
-        "Returns unread posts like board_read.",
+        "Round-table board: join an open board (accepts an invite or joins fresh). A row "
+        "held by an older uuid with your name is rebound to you when your stored ref does "
+        "not conflict and your name claim is strictly newer. This is the only call that "
+        "rebinds an OWNER row (a /clear'd owner reclaiming its board; the board's owner "
+        "follows); board_register never does. Returns unread posts like board_read.",
         {**caller, "slug": SLUG_SCHEMA},
         ["caller", "slug"],
         [{"caller": _CALLER_EX, "slug": "hb-compat-event-api"}],
@@ -158,9 +176,11 @@ def build_board_registry(
         "left out of push_to and bundled into their next push as a suffix "
         "'(+N queued: seq a, b; /board read <slug>)'. Queued pushes the author never sent "
         "are promoted by board_owed once the window ends, and fall back to the digest "
-        "after 30 min. Returns {seq, push_to[{address, member_id, line, addressed?, "
-        "delivery_key}], coalesced_count (= queued)}; send each push_to line with "
-        "SendMessage, then board_mark_pushed. delivery_key is stable per delivery, so a "
+        "after 30 min. Returns {seq, push_to[{address, member_id, session_uuid, line, "
+        "addressed?, delivery_key}], coalesced_count (= queued)}; send each push_to line with "
+        "SendMessage, then board_mark_pushed. session_uuid is the member row's bound session "
+        "(a newer non-member session with the same name+ref is not the recipient). "
+        "delivery_key is stable per delivery, so a "
         "repeated send can be dropped. Each hand-out leases its deliveries for 10 min. "
         "seq is global across boards, not per board. A repeat with the same "
         "idempotency_key returns the original post (checked before `to` is re-resolved), "
@@ -212,7 +232,9 @@ def build_board_registry(
         wrap,
         engine.board_mark_pushed,
         "Round-table board: the post's author reports which push_to member_ids were sent or "
-        "failed (failed receivers fall back to the digest).",
+        "failed (failed receivers fall back to the digest). Pass member_id exactly as the "
+        "hand-out returned it: it is the delivery's ack key. An ack for a delivery an "
+        "owner reclaim already sent to the digest succeeds and changes nothing.",
         {
             **caller,
             "seq": {"type": "integer"},
@@ -226,7 +248,8 @@ def build_board_registry(
         wrap,
         engine.board_owed,
         "Round-table board: your own pushes still owed after 10 minutes, as "
-        "[{seq, slug, member_id, address, line, delivery_key}]. Each listed delivery is "
+        "[{seq, slug, member_id, session_uuid, address, line, delivery_key}]. Each listed "
+        "delivery is "
         "leased to this call for 10 min, so a repeat call does not list it again.",
         caller,
         ["caller"],
@@ -285,7 +308,8 @@ def build_board_registry(
         "Round-table board: the owner hands the board to a member, or a member claims it "
         "when the owner is gone (3 days unseen or last push failed). Writes a handoff post "
         "addressed to the incoming owner (unless they are the caller) and returns "
-        "{owner, seq, push_to, coalesced_count}; send push_to like board_post's.",
+        "{owner, seq, push_to, coalesced_count}; send push_to like board_post's. "
+        "stale_member when the named member's session has not claimed its name for 3 days.",
         {**caller, "slug": SLUG_SCHEMA, "new_owner": ADDRESS_SCHEMA},
         ["caller", "slug", "new_owner"],
         [{"caller": _CALLER_EX, "slug": "hb-compat-event-api", "new_owner": {"name": "event-bus"}}],

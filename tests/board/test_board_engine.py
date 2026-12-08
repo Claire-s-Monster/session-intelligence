@@ -352,8 +352,9 @@ async def test_queued_rows_older_than_30_minutes_fall_back_to_the_digest(board, 
     assert await push_states(db, second["seq"]) == ["digest", "digest"]
 
 
-async def test_superseded_same_name_member_gets_no_push(board, db):
+async def test_superseded_same_name_member_gets_no_push(board, db, clock):
     owner, (m0,) = await team(board, 1)
+    clock.advance(minutes=1)  # a rebind needs a strictly newer name claim
     reborn = make_caller("member0")
     joined = await board.board_join(caller=reborn, slug="hb-api")
     assert joined["status"] == "success"

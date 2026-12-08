@@ -105,7 +105,16 @@ async def test_to_errors(board, db):
     assert missing["code"] == "invalid_params"
 
     twin = make_caller("member0")
-    await board.board_register(caller=twin)
+    # Registered by hand: board_register would rebind member0's row to the twin
+    # (same name, no conflicting ref), and this case needs two such members.
+    async with db.board_tx() as tx:
+        await tx.execute(
+            "INSERT INTO board_sessions (session_uuid, session_name, last_seen_at) "
+            "VALUES (?, ?, ?)",
+            twin["session_uuid"],
+            "member0",
+            board.now(),
+        )
     async with db.board_tx() as tx:
         await tx.execute(
             "INSERT INTO board_members (board_id, session_uuid, role, last_read_seq) "
@@ -155,6 +164,7 @@ async def test_sqlite_migration_adds_columns_to_old_board_tables(tmp_path):
     assert "to_addresses" in posts
     assert "bundled_into" in pushes
     assert "leased_until" in pushes
+    assert "origin_member_id" in pushes
 
 
 async def test_postgres_migration_adds_columns_to_old_board_tables(db):
@@ -162,16 +172,19 @@ async def test_postgres_migration_adds_columns_to_old_board_tables(db):
         pytest.skip("PostgreSQL only")
     prefixes = ("ALTER TABLE board_posts", "ALTER TABLE board_pushes")
     alters = [m for m in _MIGRATIONS if m.startswith(prefixes)]
-    assert len(alters) == 3
+    assert len(alters) == 4
+    cols = {"to_addresses", "bundled_into", "leased_until", "origin_member_id"}
     async with db.board_tx() as tx:
         await tx.execute("ALTER TABLE board_posts DROP COLUMN to_addresses")
         await tx.execute("ALTER TABLE board_pushes DROP COLUMN bundled_into")
         await tx.execute("ALTER TABLE board_pushes DROP COLUMN leased_until")
+        await tx.execute("ALTER TABLE board_pushes DROP COLUMN origin_member_id")
         for stmt in alters:
             await tx.execute(stmt)
         found = await tx.fetch(
             "SELECT column_name FROM information_schema.columns "
             "WHERE table_name IN ('board_posts', 'board_pushes') "
-            "AND column_name IN ('to_addresses', 'bundled_into', 'leased_until')"
+            "AND column_name IN ('to_addresses', 'bundled_into', 'leased_until', "
+            "'origin_member_id')"
         )
-    assert {r["column_name"] for r in found} == {"to_addresses", "bundled_into", "leased_until"}
+    assert {r["column_name"] for r in found} == cols

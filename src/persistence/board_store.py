@@ -21,7 +21,8 @@ _DDL_TEMPLATE: tuple[str, ...] = (
     "session_name TEXT NOT NULL, "
     "session_ref TEXT, "
     "project_path TEXT, "
-    "last_seen_at {TS} NOT NULL)",
+    "last_seen_at {TS} NOT NULL, "
+    "name_seen_at {TS})",
     "CREATE INDEX IF NOT EXISTS idx_board_sessions_name ON board_sessions(session_name)",
     "CREATE TABLE IF NOT EXISTS board_boards ("
     "id {PK}, "
@@ -46,6 +47,7 @@ _DDL_TEMPLATE: tuple[str, ...] = (
     "joined_at {TS}, "
     "last_read_seq BIGINT NOT NULL DEFAULT 0, "
     "last_pushed_at {TS}, "
+    "last_push_id BIGINT, "
     "UNIQUE (board_id, session_uuid))",
     "CREATE INDEX IF NOT EXISTS idx_board_members_session ON board_members(session_uuid)",
     "CREATE INDEX IF NOT EXISTS idx_board_members_board ON board_members(board_id)",
@@ -72,7 +74,8 @@ _DDL_TEMPLATE: tuple[str, ...] = (
     "created_at {TS} NOT NULL, "
     "sent_at {TS}, "
     "bundled_into BIGINT, "
-    "leased_until {TS})",
+    "leased_until {TS}, "
+    "origin_member_id BIGINT)",
     "CREATE INDEX IF NOT EXISTS idx_board_pushes_member_state ON board_pushes(member_id, state)",
     "CREATE INDEX IF NOT EXISTS idx_board_pushes_state_created ON board_pushes(state, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_board_pushes_post ON board_pushes(post_seq)",
@@ -132,6 +135,17 @@ def as_datetime(value: Any) -> datetime | None:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
+def sqlite_ts(value: Any) -> str | None:
+    """A timestamp in the one text form SQLite board rows are written in.
+
+    UTC with microseconds, as SqliteBoardTx binds datetimes: text comparison of
+    two values in this form orders them by instant. Legacy values (no
+    fractional part, other offsets) do not, so migrations normalise them.
+    """
+    parsed = as_datetime(value)
+    return parsed.astimezone(UTC).isoformat(timespec="microseconds") if parsed else None
+
+
 def as_iso(value: Any) -> str | None:
     parsed = as_datetime(value)
     return parsed.isoformat() if parsed else None
@@ -153,6 +167,17 @@ class BoardTx:
     # Appended to a SELECT: lock its rows but skip those another tx holds.
     skip_locked = ""
     json_in = "?"
+    # Scalar max of two values; canonical text on SQLite orders by instant.
+    greatest = "MAX"
+    # True where timestamps are text (SQLite): SQL MAX would compare strings, so
+    # callers take the monotonic max on parsed datetimes under the write lock.
+    text_timestamps = False
+
+    async def newest(self, sql: str, args: tuple[Any, ...], column: str, now: datetime) -> datetime:
+        """max(now, stored) for one row, compared chronologically across text formats."""
+        row = await self.fetchrow(sql, *args)
+        stored = as_datetime(row[column]) if row else None
+        return max(now, stored) if stored else now
 
     def __init__(self, conn: Any) -> None:
         self._conn = conn
@@ -168,6 +193,13 @@ class BoardTx:
         """Run a statement and return the affected row count."""
         raise NotImplementedError
 
+    async def lock_names(self, names: Any) -> None:
+        """Serialise this tx with others touching the same session names.
+
+        No-op on SQLite (BEGIN IMMEDIATE already serialises every writer).
+        """
+        return None
+
 
 class PgBoardTx(BoardTx):
     # OF m: the member select LEFT JOINs board_sessions, and PG refuses to lock
@@ -177,6 +209,7 @@ class PgBoardTx(BoardTx):
     board_lock = " FOR UPDATE"
     skip_locked = " FOR UPDATE SKIP LOCKED"
     json_in = "CAST(? AS JSONB)"
+    greatest = "GREATEST"
 
     @staticmethod
     def _convert(sql: str) -> str:
@@ -192,13 +225,27 @@ class PgBoardTx(BoardTx):
         tail = str(status).rsplit(" ", 1)[-1]
         return int(tail) if tail.isdigit() else 0
 
+    async def lock_names(self, names: Any) -> None:
+        """Transaction-scoped advisory lock per name, in sorted order.
+
+        Register (claim, then match unresolved invites) and invite (resolve the
+        name, then insert an unresolved invite) each read what the other writes;
+        under READ COMMITTED both could miss the other's uncommitted row. Holding
+        the name lock across both steps serialises them.
+        """
+        for name in sorted({str(n) for n in names}):
+            await self._conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('board_session_name'), hashtext($1))",
+                name,
+            )
+
 
 class SqliteBoardTx(BoardTx):
+    text_timestamps = True
+
     @staticmethod
     def _args(args: tuple[Any, ...]) -> tuple[Any, ...]:
-        return tuple(
-            a.isoformat(timespec="microseconds") if isinstance(a, datetime) else a for a in args
-        )
+        return tuple(sqlite_ts(a) if isinstance(a, datetime) else a for a in args)
 
     async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
         cursor = await self._conn.execute(sql, self._args(args))

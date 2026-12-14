@@ -126,8 +126,9 @@ async def test_relative_project_path_falls_through_to_resolved_session_path(engi
         trigger_context="some trigger",
     )
 
+    # #282: the resolved session no longer borrows the prior session's path.
     stored_path = await _stored_learning_project_path(db, "proj-153", result.learning.id)
-    assert stored_path == "/abs/real/proj-153"
+    assert stored_path == UNKNOWN_PROJECT_PATH
 
 
 # ---------------------------------------------------------------------------
@@ -171,5 +172,6 @@ async def test_sentinel_project_path_not_stored_as_caller_value(engine, db):
         trigger_context="some trigger",
     )
 
+    # #282: no borrowing from the prior session; the honest sentinel is kept.
     stored_path = await _stored_learning_project_path(db, "proj-153", result.learning.id)
-    assert stored_path == "/abs/real/proj-153"
+    assert stored_path == UNKNOWN_PROJECT_PATH

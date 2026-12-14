@@ -309,6 +309,15 @@ class SessionContextRequiredError(ValueError):
     """Raised when a session_* write tool is called without any session identifier."""
 
 
+class SessionBindingError(SessionContextRequiredError):
+    """A write could not be bound to exactly one session (#282).
+
+    Subclasses SessionContextRequiredError so every writer's existing
+    ``except SessionContextRequiredError: raise`` lets it reach the caller
+    instead of being swallowed into a half-formed result.
+    """
+
+
 class InvalidEntryContentError(ValueError):
     """Raised when logged content is a captured tool result rather than knowledge."""
 
@@ -502,31 +511,38 @@ class SessionIntelligenceEngine:
                 session.project_name = new_name
         return True
 
-    async def _derive_project_path(
-        self, project_name: str | None, caller_path: str | None
-    ) -> str | None:
-        """Best-effort project_path for a session this call is about to create.
+    async def _find_project_session(
+        self,
+        project_name: str,
+        path_scope: dict[str, str],
+        require_unique_for: str | None,
+    ) -> dict[str, Any] | None:
+        """Newest active session of a project; for writers, refuse to guess.
 
-        A caller-supplied absolute path always wins. Failing that, fall back to the
-        most recent session recorded for the same project_name: that is the same
-        evidence project-filtered recall matches against, so deriving it keeps the
-        written row recallable instead of stranding it behind the "_unknown_"
-        sentinel (issue #151). It is an inference, not a fact -- a project can move
-        on disk -- but the alternative in that window is a row that is unrecallable
-        unconditionally.
+        With ``require_unique_for`` (the calling tool's name) more than one
+        candidate raises SessionBindingError listing up to 5 of them (#282).
         """
-        if caller_path is not None:
-            return caller_path
-        if not project_name or not self.database:
-            return None
-        try:
-            derived = await self.database.find_recent_project_path(project_name)
-        except Exception as e:
-            debug_logger.error(f"Error deriving project_path for {project_name!r}: {e}")
-            return None
-        if derived and derived != UNKNOWN_PROJECT_PATH and Path(derived).is_absolute():
-            return derived
-        return None
+        assert self.database is not None
+        if not require_unique_for:
+            return await self.database.find_recent_session_by_project(
+                project_name, status="active", **path_scope
+            )
+        candidates = await self.database.find_active_sessions_by_project(
+            project_name, project_path=path_scope.get("project_path")
+        )
+        if len(candidates) > 1:
+            lines = [
+                f"  session_id={c['id']} session_name={c.get('session_name')!r} "
+                f"project_path={c.get('project_path')!r} started_at={c.get('started_at')}"
+                for c in candidates[:5]
+            ]
+            raise SessionBindingError(
+                f"{require_unique_for}: {len(candidates)} active sessions match "
+                f"project_name={project_name!r}; refusing to guess which one to write into. "
+                "Pass session_id (the 'Session id:' line from the SessionStart context). "
+                "Candidates:\n" + "\n".join(lines)
+            )
+        return candidates[0] if candidates else None
 
     async def _ambiguous_binding_warnings(
         self, bound_id: str, project_name: str, path_scope: dict[str, str]
@@ -618,6 +634,17 @@ class SessionIntelligenceEngine:
                     }
                 )
         if caller_name and row_name and caller_name != row_name:
+            # #282: a real, bound row is never silently re-filed under another
+            # project. Unbound/"unknown" rows and healable (sentinel or
+            # server-cwd-stamped) rows legitimately take the caller's name.
+            if row_name not in (UNBOUND, "unknown") and not is_healable_path(
+                row_path, row_metadata
+            ):
+                raise SessionBindingError(
+                    f"session {session_id} is bound to project_name={row_name!r}; caller "
+                    f"passed project_name={caller_name!r}. Nothing was written. Omit "
+                    "project_name when passing session_id, or pass the matching one."
+                )
             warnings.append(
                 {
                     "kind": "project_name_mismatch",
@@ -640,11 +667,15 @@ class SessionIntelligenceEngine:
         create_if_missing: bool = True,
         project_path: str | None = None,
         set_current: bool = True,
+        require_unique_for: str | None = None,
     ) -> "ResolvedSessionContext":
         """Resolve a session and tag where its project_path came from (#241).
 
         ``set_current=False`` keeps the resolver from caching the result in the
         process-wide ``_current_session_id`` (read-only callers, issue #274).
+        ``require_unique_for`` (a writer tool's name) makes a project_name-only
+        lookup raise SessionBindingError when several active sessions match
+        instead of binding to the newest (#282).
 
         ``project_path_source``: "caller" if the resolved path is the one the
         caller passed, "unknown" for the sentinel/no path, else "derived".
@@ -657,6 +688,7 @@ class SessionIntelligenceEngine:
             create_if_missing=create_if_missing,
             project_path=project_path,
             set_current=set_current,
+            require_unique_for=require_unique_for,
         )
         return replace(
             resolved,
@@ -675,6 +707,7 @@ class SessionIntelligenceEngine:
         create_if_missing: bool = True,
         project_path: str | None = None,
         set_current: bool = True,
+        require_unique_for: str | None = None,
     ) -> "ResolvedSessionContext":
         """Resolve a session ID from a flexible identifier set.
 
@@ -756,9 +789,8 @@ class SessionIntelligenceEngine:
                 project_name=project_name or "_unbound_",
                 metadata={
                     "session_name": session_name,
-                    "project_path": await self._derive_project_path(
-                        project_name, safe_project_path
-                    ),
+                    # #282: never borrow another session's path.
+                    "project_path": safe_project_path,
                 },
                 session_name=session_name,
             )
@@ -792,15 +824,15 @@ class SessionIntelligenceEngine:
                 # Issue #98: a caller-supplied path scopes the lookup, so two
                 # worktrees sharing a project_name do not share a session.
                 path_scope = {"project_path": safe_project_path} if safe_project_path else {}
-                match = await self.database.find_recent_session_by_project(
-                    project_name, status="active", **path_scope
+                match = await self._find_project_session(
+                    project_name, path_scope, require_unique_for
                 )
                 if match is None and safe_project_path:
                     # #98: separate worktrees get separate sessions, but adopt a
                     # legacy pathless session rather than minting a duplicate.
-                    legacy = await self.database.find_recent_session_by_project(
-                        project_name, status="active"
-                    )
+                    # Not uniqueness-checked: other worktrees' real-path sessions
+                    # are candidates here but are never adopted (path check below).
+                    legacy = await self._find_project_session(project_name, {}, None)
                     legacy_path = legacy.get("project_path") if legacy else None
                     if legacy is not None and usable_project_path(legacy_path) is None:
                         match = legacy
@@ -812,8 +844,12 @@ class SessionIntelligenceEngine:
                         session_id=match["id"],
                         project_name=match.get("project_name"),
                         project_path=match.get("project_path"),
-                        warnings=await self._ambiguous_binding_warnings(
-                            match["id"], project_name, path_scope
+                        warnings=(
+                            []
+                            if require_unique_for
+                            else await self._ambiguous_binding_warnings(
+                                match["id"], project_name, path_scope
+                            )
                         ),
                     )
             if not create_if_missing:
@@ -821,9 +857,8 @@ class SessionIntelligenceEngine:
             result = self._create_session(
                 mode="explicit",
                 project_name=project_name,
-                metadata={
-                    "project_path": await self._derive_project_path(project_name, safe_project_path)
-                },
+                # #282: never borrow another session's path.
+                metadata={"project_path": safe_project_path},
             )
             # Persist session to DB so FK references work: _create_session only
             # writes session_cache/filesystem, never the sessions row that
@@ -1895,6 +1930,7 @@ class SessionIntelligenceEngine:
                 project_name=project_name,
                 allow_unbound=allow_unbound,
                 project_path=project_path,
+                require_unique_for="session_track_execution",
             )
             session_id = resolved.session_id
             debug_logger.info(f"Resolved session_id: {session_id}")
@@ -2549,6 +2585,7 @@ class SessionIntelligenceEngine:
                 project_name=project_name,
                 allow_unbound=allow_unbound,
                 project_path=project_path,
+                require_unique_for="session_log_decision",
             )
             resolved_id = resolved.session_id
             # Persist newly-created session to DB if needed
@@ -2711,6 +2748,7 @@ class SessionIntelligenceEngine:
             project_name=project_name,
             allow_unbound=allow_unbound,
             project_path=project_path,
+            require_unique_for="session_track_file_operation",
         )
         resolved_id = resolved.session_id
         # Persist newly-created session to DB if needed
@@ -3756,6 +3794,7 @@ class SessionIntelligenceEngine:
                     project_name=project_name,
                     allow_unbound=allow_unbound,
                     project_path=project_path,
+                    require_unique_for="session_create_notebook",
                 )
                 session_id = resolved.session_id
                 nb_warnings = list(resolved.warnings)
@@ -4804,7 +4843,10 @@ class SessionIntelligenceEngine:
             if rows:
                 return rows[0]["session_id"], "project_name", None
             resolved = await self._resolve_session_context(
-                project_name=project_name, create_if_missing=False, set_current=False
+                project_name=project_name,
+                create_if_missing=False,
+                set_current=False,
+                require_unique_for="session_update_notebook",
             )
             return resolved.session_id, "project_name", None
         if allow_unbound:
@@ -5673,6 +5715,7 @@ class SessionIntelligenceEngine:
                 project_name=project_name,
                 allow_unbound=allow_unbound,
                 project_path=project_path,
+                require_unique_for="session_log_learning",
             )
             resolved_session_id = resolved_ctx.session_id
             # Persist newly-created session to DB if needed

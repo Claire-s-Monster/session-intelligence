@@ -263,7 +263,9 @@ class LeanMCPInterface:
         registry["session_log_decision"] = {
             "implementation": self._wrap_async_tool(self.session_engine.session_log_decision),
             "description": (
-                "Log a decision made on this project. "
+                "Log a decision made on this project. Pass session_id (shown as 'Session id:' "
+                "in the SessionStart context); a project_name-only write errors when several "
+                "sessions of that project are active. "
                 "**SYSTEM**: session — project-scoped work history bound to project_name. "
                 "**TIER**: decision — atomic choice (what was decided + reasoning). "
                 "**ANTI-DUPE**: call session_recall(project_name=X) or "
@@ -679,7 +681,9 @@ class LeanMCPInterface:
                 self.session_engine.session_create_notebook_async
             ),
             "description": (
-                "Create a reasoning narrative for this project session. A notebook is "
+                "Create a reasoning narrative for this project session. Pass session_id (shown "
+                "as 'Session id:' in the SessionStart context); a project_name-only write errors "
+                "when several sessions of that project are active. A notebook is "
                 "caller-authored prose (see body) plus an optional derived appendix of "
                 "compiled sections. "
                 "**SYSTEM**: session — project-scoped work history. "
@@ -1483,7 +1487,9 @@ class LeanMCPInterface:
             "implementation": self._wrap_async_tool(self.session_engine.session_log_learning),
             "description": (
                 "Log a reusable pattern or fix discovered while working on this project. "
-                "**SYSTEM**: session — project-scoped work history. "
+                "Pass session_id (shown as 'Session id:' in the SessionStart context); a "
+                "project_name-only write errors when several sessions of that project are "
+                "active. **SYSTEM**: session — project-scoped work history. "
                 "**TIER**: learning — reusable pattern with when/how-to-apply guidance. "
                 "**ANTI-DUPE**: call session_search(query=X, search_type='learnings') "
                 "or session_recall(project_name=Y) FIRST; if a similar pattern exists, "

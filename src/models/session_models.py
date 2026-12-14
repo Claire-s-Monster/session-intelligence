@@ -603,6 +603,12 @@ class SessionResult(BaseModel):
     next_steps: list[str] = Field(default_factory=list)
     # Issue #241: "caller" | "derived" | "unknown" -- who supplied project_path.
     project_path_source: str | None = None
+    # Issue #281 (create only): [{kind, message}], the parent echoed back, and
+    # the old scope plus per-table row counts when rebind_project moved the session.
+    warnings: list[dict[str, Any]] = Field(default_factory=list)
+    parent_project_name: str | None = None
+    moved_from: dict[str, str | None] | None = None
+    moved_counts: dict[str, int] | None = None
 
     @computed_field  # type: ignore[prop-decorator]
     @property

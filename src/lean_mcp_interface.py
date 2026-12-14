@@ -136,7 +136,31 @@ class LeanMCPInterface:
                         "type": "string",
                         "description": (
                             "Resolve against for resume/finalize/validate; sets the "
-                            "session's name on create (an existing name is kept)."
+                            "session's name on create. On create-adopt a different "
+                            "non-empty name replaces the stored one (latest wins; the "
+                            "message reports the rename)."
+                        ),
+                    },
+                    "parent_project_name": {
+                        "type": "string",
+                        "description": (
+                            "For create (new or adopt): after binding, set this as the "
+                            "parent of the session's project_name (same rules as "
+                            "session_set_project_parent; idempotent; skipped if equal). "
+                            "A rejection (cycle, bad name) is reported in `warnings`; "
+                            "create still succeeds. Echoed in the result."
+                        ),
+                    },
+                    "rebind_project": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": (
+                            "For create-adopt: when true, a project_name differing from "
+                            "the adopted session's MOVES it (and project_path, if "
+                            "absolute) together with this session's decisions, notebook "
+                            "and learnings scoped to the old name; result carries "
+                            "moved_from and moved_counts. When false, a differing "
+                            "project_name is ignored with a project_name_ignored warning."
                         ),
                     },
                     "include_details": {

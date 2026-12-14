@@ -833,6 +833,45 @@ class PostgreSQLBackend(BaseDatabaseBackend):
             )
         return str(status).endswith(" 1")
 
+    @db_retry
+    async def rebind_session_project(
+        self,
+        session_id: str,
+        new_name: str,
+        new_path: str | None,
+        old_name: str | None,
+        old_path: str | None,
+    ) -> dict[str, int]:
+        """Move a session and its old-scope entries to a new project (issue #281).
+
+        Explicit UPDATE: the save_session upsert never overwrites a real stored
+        project_path/project_name. One transaction.
+        """
+        pool = self._ensure_connected()
+        counts: dict[str, int] = {}
+        async with pool.acquire() as conn, conn.transaction():
+            await conn.execute(
+                "UPDATE sessions SET project_name = $1, "
+                "project_path = COALESCE($2::text, project_path) WHERE id = $3",
+                new_name,
+                new_path,
+                session_id,
+            )
+            for table, session_col in transfer.REBIND_TABLES:
+                status = await conn.execute(
+                    f"UPDATE {table} SET project_name = $1, "  # noqa: S608 - constant names
+                    "project_path = CASE WHEN $2::text IS NOT NULL AND project_path = $3::text "
+                    f"THEN $2::text ELSE project_path END WHERE {session_col} = $4 "
+                    "AND project_name = $5",
+                    new_name,
+                    new_path,
+                    old_path,
+                    session_id,
+                    old_name,
+                )
+                counts[table] = int(str(status).rsplit(" ", 1)[-1])
+        return counts
+
     @staticmethod
     def _project_row(row: Any) -> dict[str, Any]:
         out = dict(row)

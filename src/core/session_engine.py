@@ -1075,6 +1075,8 @@ class SessionIntelligenceEngine:
         session_name: str | None = None,
         allow_unbound: bool = False,
         include_details: bool = False,
+        parent_project_name: str | None = None,
+        rebind_project: bool = False,
     ) -> SessionResult:
         """
         Comprehensive session lifecycle management with intelligent tracking.
@@ -1098,7 +1100,11 @@ class SessionIntelligenceEngine:
         is used verbatim (e.g. to bind to Claude Code's native session UUID)
         instead of minting a new one; if a session already exists under that
         id, it is adopted idempotently rather than replaced (issue #115); a completed or abandoned
-        session is reactivated on adoption (issue #218).
+        session is reactivated on adoption (issue #218). On adopt, a different
+        non-empty session_name replaces the stored one (latest wins, #281);
+        parent_project_name sets the bound project's parent (rejections become
+        ``warnings``); rebind_project=True moves an adopted session (and its
+        entries scoped to the old name) to a different project_name.
         """
         try:
             result = await self._manage_lifecycle_impl(
@@ -1112,6 +1118,8 @@ class SessionIntelligenceEngine:
                 session_name=session_name,
                 allow_unbound=allow_unbound,
                 include_details=include_details,
+                parent_project_name=parent_project_name,
+                rebind_project=rebind_project,
             )
             # Issue #241: say who supplied the recorded path. No session_data
             # (e.g. an error/no-row result) leaves it unset (legacy fallback).
@@ -1144,6 +1152,8 @@ class SessionIntelligenceEngine:
         session_name: str | None = None,
         allow_unbound: bool = False,
         include_details: bool = False,
+        parent_project_name: str | None = None,
+        rebind_project: bool = False,
     ) -> SessionResult:
         """Session lifecycle management.
 
@@ -1183,53 +1193,15 @@ class SessionIntelligenceEngine:
                 existing = await self._hydrate_session(session_id)
 
                 if existing is not None:
-                    self._current_session_id = session_id
-                    self._current_session_set_in_process = True
-                    message = f"Session {session_id} already exists; adopted existing session"
-                    changed = False
-                    # Issue #218: a completed/abandoned session being reused must
-                    # become active again, or status='active' filters (e.g.
-                    # find_recent_session_by_project) and the reaper stop seeing it.
-                    if existing.status in (SessionStatus.COMPLETED, SessionStatus.ABANDONED):
-                        prior_status = existing.status.value
-                        existing.status = SessionStatus.ACTIVE
-                        existing.completed = None
-                        existing.last_seen_at = datetime.now(UTC)
-                        message = (
-                            f"Session {session_id} already exists; adopted and "
-                            f"reactivated existing session (was {prior_status})"
-                        )
-                        changed = True
-                    if session_name and not existing.session_name:
-                        existing.session_name = session_name
-                        changed = True
-                    elif session_name and existing.session_name != session_name:
-                        message += (
-                            f"; kept existing session_name {existing.session_name!r} "
-                            f"(requested {session_name!r})"
-                        )
-                    # Issue #241: adopting a hook-created (sentinel-path) session
-                    # with a real path binds it; a real stored path is kept.
-                    if self._heal_session_path(
+                    adopted = await self._adopt_existing_session(
                         existing,
-                        usable_project_path(create_metadata.get("project_path")),
-                        project_name,
-                    ):
-                        changed = True
-                    if changed:
-                        self.mark_dirty(session_id)
-                        if self.database:
-                            await self.database.save_session(existing.model_dump(mode="python"))
-                    return SessionResult(
-                        session_id=session_id,
-                        operation="create",
-                        status="success",
-                        message=message,
-                        session_data=(
-                            existing if include_details else self._compact_session_data(existing)
-                        ),
-                        next_steps=["Initialize agent tracking", "Set up workflow state"],
+                        project_name=project_name,
+                        new_path=usable_project_path(create_metadata.get("project_path")),
+                        session_name=session_name,
+                        rebind_project=rebind_project,
+                        include_details=include_details,
                     )
+                    return await self._finish_create(adopted, parent_project_name)
 
             created_path = usable_project_path(create_metadata.get("project_path"))
             if not project_name and created_path:
@@ -1260,7 +1232,7 @@ class SessionIntelligenceEngine:
                         )
                     except Exception as e:
                         debug_logger.error(f"Error persisting session to DB: {e}")
-            return result
+            return await self._finish_create(result, parent_project_name)
         elif operation == "resume":
             return await self._resume_session(
                 auto_recovery,
@@ -1295,6 +1267,133 @@ class SessionIntelligenceEngine:
                 status="error",
                 message=f"Unknown operation: {operation}",
             )
+
+    async def _adopt_existing_session(
+        self,
+        existing: Session,
+        *,
+        project_name: str | None,
+        new_path: str | None,
+        session_name: str | None,
+        rebind_project: bool,
+        include_details: bool,
+    ) -> SessionResult:
+        """Create-adopt of an existing session row (issues #115, #218, #241, #281)."""
+        session_id = existing.id
+        self._current_session_id = session_id
+        self._current_session_set_in_process = True
+        message = f"Session {session_id} already exists; adopted existing session"
+        warnings: list[dict[str, Any]] = []
+        changed = False
+        # Issue #218: a completed/abandoned session being reused must
+        # become active again, or status='active' filters (e.g.
+        # find_recent_session_by_project) and the reaper stop seeing it.
+        if existing.status in (SessionStatus.COMPLETED, SessionStatus.ABANDONED):
+            prior_status = existing.status.value
+            existing.status = SessionStatus.ACTIVE
+            existing.completed = None
+            existing.last_seen_at = datetime.now(UTC)
+            message = (
+                f"Session {session_id} already exists; adopted and "
+                f"reactivated existing session (was {prior_status})"
+            )
+            changed = True
+        # Issue #281: the latest non-empty name wins (a rename re-sends create).
+        if session_name and existing.session_name != session_name:
+            if existing.session_name:
+                message += f"; renamed session_name {existing.session_name!r} -> {session_name!r}"
+            existing.session_name = session_name
+            changed = True
+        # Issue #241: adopting a hook-created (sentinel-path) session
+        # with a real path binds it; a real stored path is kept.
+        if self._heal_session_path(existing, new_path, project_name):
+            changed = True
+        moved_from: dict[str, str | None] | None = None
+        if project_name and project_name != existing.project_name:
+            if rebind_project:
+                moved_from = {
+                    "project_name": existing.project_name,
+                    "project_path": existing.project_path,
+                }
+                existing.project_name = project_name
+                if new_path:
+                    existing.project_path = new_path
+                changed = True
+            elif existing.project_name not in (UNBOUND, "unknown"):
+                warnings.append(
+                    {
+                        "kind": "project_name_ignored",
+                        "message": (
+                            f"session {session_id} is bound to project_name="
+                            f"{existing.project_name!r}; caller passed {project_name!r}, "
+                            "which was ignored. Pass rebind_project=true to move the "
+                            "session (and its entries) to the new project."
+                        ),
+                    }
+                )
+        moved_counts: dict[str, int] | None = None
+        if changed:
+            self.mark_dirty(session_id)
+            if self.database:
+                await self.database.save_session(existing.model_dump(mode="python"))
+                if moved_from is not None:
+                    try:
+                        moved_counts = await self.database.rebind_session_project(
+                            session_id,
+                            existing.project_name,
+                            new_path,
+                            moved_from["project_name"],
+                            moved_from["project_path"],
+                        )
+                    except Exception:
+                        # Keep the cache in step with the unchanged database rows.
+                        existing.project_name = moved_from["project_name"] or existing.project_name
+                        existing.project_path = moved_from["project_path"] or existing.project_path
+                        raise
+        return SessionResult(
+            session_id=session_id,
+            operation="create",
+            status="success",
+            message=message,
+            session_data=(existing if include_details else self._compact_session_data(existing)),
+            next_steps=["Initialize agent tracking", "Set up workflow state"],
+            warnings=warnings,
+            moved_from=moved_from,
+            moved_counts=moved_counts if moved_from is not None else None,
+        )
+
+    async def _finish_create(
+        self, result: SessionResult, parent_project_name: str | None
+    ) -> SessionResult:
+        """Apply the optional ``parent_project_name`` to a bound session (issue #281).
+
+        Reuses session_set_project_parent (validation, cycle check, idempotent
+        upsert); a rejection becomes a warning and create still succeeds.
+        """
+        parent = parent_project_name.strip() if isinstance(parent_project_name, str) else ""
+        if not parent or result.status != "success":
+            return result
+        data = result.session_data
+        name = (
+            data.get("project_name")
+            if isinstance(data, dict)
+            else getattr(data, "project_name", None)
+        )
+        result.parent_project_name = parent
+        if not name or name in (UNBOUND, "unknown"):
+            result.warnings.append(
+                {
+                    "kind": "parent_project_skipped",
+                    "message": "session has no project_name; parent_project_name was not applied.",
+                }
+            )
+        elif parent != name:
+            outcome = await self.session_set_project_parent(name, parent)
+            if outcome.get("status") == "error":
+                result.warnings.append(
+                    {"kind": "parent_project_rejected", "message": str(outcome.get("message"))}
+                )
+        return result
 
     def _create_session(
         self,

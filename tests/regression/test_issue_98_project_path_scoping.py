@@ -153,7 +153,7 @@ class TestCreateSessionName:
         )
         assert logged.session_id == created.session_id
 
-    async def test_adopt_sets_missing_name_but_never_overwrites(self, engine, paths):
+    async def test_adopt_sets_missing_name_and_latest_name_wins(self, engine, paths):
         first = await engine.session_manage_lifecycle(
             "create", project_name=PROJECT, project_path=paths[0], session_id="native-uuid-98"
         )
@@ -165,11 +165,13 @@ class TestCreateSessionName:
         assert "adopted" in named.message
         assert (await engine.database.get_session("native-uuid-98"))["session_name"] == "late-name"
 
-        clash = await engine.session_manage_lifecycle(
+        renamed = await engine.session_manage_lifecycle(
             "create", session_id="native-uuid-98", session_name="other-name"
         )
-        assert "kept existing session_name 'late-name'" in clash.message
-        assert (await engine.database.get_session("native-uuid-98"))["session_name"] == "late-name"
+        assert "renamed session_name 'late-name' -> 'other-name'" in renamed.message
+        assert (await engine.database.get_session("native-uuid-98"))["session_name"] == (
+            "other-name"
+        )
 
     async def test_create_with_only_project_path_derives_a_name(self, engine, paths):
         created = await engine.session_manage_lifecycle("create", project_path=paths[0])

@@ -1,7 +1,8 @@
 """Regression tests for #216: opt-in ``si.projectName`` override.
 
-Linked worktrees keep deriving the bare remote basename; only an explicit git
-config value changes the name. Uses real temporary git repositories.
+An explicit git config value overrides the repository name (linked worktrees
+are then qualified per #281, see test_issue_281_project_identity). Uses real
+temporary git repositories.
 """
 
 from __future__ import annotations
@@ -64,15 +65,16 @@ def test_repo_wide_override(repo: Path) -> None:
     assert derive_project_name(repo) == "custom-name"
 
 
-def test_linked_worktree_shares_bare_name(repo: Path, linked: Path) -> None:
-    assert derive_project_name(linked) == "some-repo"
+def test_linked_worktree_is_qualified_by_repo_name(repo: Path, linked: Path) -> None:
+    # #281 supersedes the shared-name rule: no shared token -> <repo>-<folder>.
+    assert derive_project_name(linked) == "some-repo-wt-feature"
     assert derive_project_name(repo) == "some-repo"
 
 
-def test_per_worktree_override_is_isolated(repo: Path, linked: Path) -> None:
+def test_per_worktree_override_becomes_the_repo_part(repo: Path, linked: Path) -> None:
     _git(repo, "config", "extensions.worktreeConfig", "true")
     _git(linked, "config", "--worktree", "si.projectName", "wt-only")
-    assert derive_project_name(linked) == "wt-only"
+    assert derive_project_name(linked) == "wt-only-wt-feature"
     assert derive_project_name(repo) == "some-repo"
 
 

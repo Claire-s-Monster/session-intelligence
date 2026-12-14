@@ -9,6 +9,7 @@ import pytest
 
 from core.session_engine import (
     ResolvedSessionContext,
+    SessionBindingError,
     SessionContextRequiredError,
     SessionIntelligenceEngine,
 )
@@ -175,13 +176,20 @@ class TestResolvePriority:
         # Also create a session for a different project with same name
         await _create_and_persist(engine, db, "other-proj", session_name="other-name")
 
-        # Pass all three — session_id must win
+        # session_id beats session_name (no project_name conflict)
         resolved = await engine._resolve_session_context(
             session_id=sid,
             session_name="other-name",
-            project_name="other-proj",
         )
         assert resolved.session_id == sid
+
+        # #282: id plus a conflicting project_name errors instead of re-filing
+        with pytest.raises(SessionBindingError):
+            await engine._resolve_session_context(
+                session_id=sid,
+                session_name="other-name",
+                project_name="other-proj",
+            )
 
 
 class TestResolvedSessionContextFields:

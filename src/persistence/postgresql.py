@@ -1178,6 +1178,34 @@ class PostgreSQLBackend(BaseDatabaseBackend):
             return None
 
     @db_retry
+    async def find_active_sessions_by_project(
+        self, project_name: str, project_path: str | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        """All non-stale active sessions of a project, newest first (#282).
+
+        Same WHERE as find_recent_session_by_project(status='active'), but
+        returns every candidate so a writer can refuse to guess among several.
+        """
+        pool = self._ensure_connected()
+        cutoff = datetime.now(UTC) - timedelta(hours=get_session_max_age_hours())
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT * FROM sessions
+                WHERE project_name = $1 AND status = 'active'
+                  AND COALESCE(last_seen_at, started_at) >= $2
+                  AND ($3::text IS NULL OR project_path = $3)
+                ORDER BY started_at DESC
+                LIMIT $4
+                """,
+                project_name,
+                cutoff,
+                project_path,
+                limit,
+            )
+            return [self._normalize_session_data(self._from_record(r)) for r in rows]
+
+    @db_retry
     async def count_recent_sessions_by_project(
         self, project_name: str, status: str = "active", project_path: str | None = None
     ) -> int:

@@ -169,7 +169,12 @@ class LeanMCPInterface:
 
         registry["session_track_execution"] = {
             "implementation": self._wrap_async_tool(self.session_engine.session_track_execution),
-            "description": "Track agent execution with pattern detection",
+            "description": (
+                "Track agent execution with pattern detection. Pass session_id (the "
+                "'Session id:' line from the SessionStart context); a project_name-only "
+                "call errors when several sessions of that project are active, and a "
+                "project_name that differs from session_id's bound project errors."
+            ),
             "schema": {
                 "type": "object",
                 "properties": {
@@ -263,7 +268,9 @@ class LeanMCPInterface:
         registry["session_log_decision"] = {
             "implementation": self._wrap_async_tool(self.session_engine.session_log_decision),
             "description": (
-                "Log a decision made on this project. "
+                "Log a decision made on this project. Pass session_id (shown as 'Session id:' "
+                "in the SessionStart context); a project_name-only write errors when several "
+                "sessions of that project are active. "
                 "**SYSTEM**: session — project-scoped work history bound to project_name. "
                 "**TIER**: decision — atomic choice (what was decided + reasoning). "
                 "**ANTI-DUPE**: call session_recall(project_name=X) or "
@@ -361,7 +368,8 @@ class LeanMCPInterface:
             ),
             "description": (
                 "Track file create/edit/delete operations for session notebook "
-                "(requires a session/project scope)"
+                "(requires a session/project scope). Pass session_id; a project_name-only "
+                "call errors when several sessions of that project are active."
             ),
             "schema": {
                 "type": "object",
@@ -679,7 +687,9 @@ class LeanMCPInterface:
                 self.session_engine.session_create_notebook_async
             ),
             "description": (
-                "Create a reasoning narrative for this project session. A notebook is "
+                "Create a reasoning narrative for this project session. Pass session_id (shown "
+                "as 'Session id:' in the SessionStart context); a project_name-only write errors "
+                "when several sessions of that project are active. A notebook is "
                 "caller-authored prose (see body) plus an optional derived appendix of "
                 "compiled sections. "
                 "**SYSTEM**: session — project-scoped work history. "
@@ -1032,7 +1042,9 @@ class LeanMCPInterface:
                 "one of body or title (title sets the NEW title). create_if_missing=true "
                 "creates the notebook when the session has none. The result reports the "
                 "title/session_id updated and resolved_by (warns when project_name "
-                "alone picked it)."
+                "alone picked it). Prefer session_id: with project_name alone and no "
+                "notebook yet, several active sessions of the project make it error; a "
+                "project_name that differs from session_id's bound project also errors."
             ),
             "schema": {
                 "type": "object",
@@ -1483,7 +1495,9 @@ class LeanMCPInterface:
             "implementation": self._wrap_async_tool(self.session_engine.session_log_learning),
             "description": (
                 "Log a reusable pattern or fix discovered while working on this project. "
-                "**SYSTEM**: session — project-scoped work history. "
+                "Pass session_id (shown as 'Session id:' in the SessionStart context); a "
+                "project_name-only write errors when several sessions of that project are "
+                "active. **SYSTEM**: session — project-scoped work history. "
                 "**TIER**: learning — reusable pattern with when/how-to-apply guidance. "
                 "**ANTI-DUPE**: call session_search(query=X, search_type='learnings') "
                 "or session_recall(project_name=Y) FIRST; if a similar pattern exists, "

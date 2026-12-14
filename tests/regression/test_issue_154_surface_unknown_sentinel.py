@@ -154,11 +154,9 @@ class TestLearningResultSurfacesSentinel:
         assert result.learning.project_path == UNKNOWN_PROJECT_PATH
         assert result.project_path_derived is False
 
-    async def test_learning_with_derived_path_reports_derived(self, engine, db):
-        """Guards against an overzealous fix: when #151's derivation logic
-        successfully recovers a real path from prior session history, that
-        must be reported as derived=True, not lumped in with the sentinel
-        case."""
+    async def test_learning_never_borrows_prior_session_path(self, engine, db):
+        """#282: prior session history is no longer a path source, so the
+        sentinel is surfaced (derived=False) rather than a borrowed path."""
         project = f"proj-154-learn-derived-{uuid.uuid4().hex[:8]}"
         await _seed_prior_session(db, project, "/home/user/repos/proj-154-derived")
 
@@ -169,8 +167,8 @@ class TestLearningResultSurfacesSentinel:
         )
 
         assert result.learning is not None
-        assert result.learning.project_path == "/home/user/repos/proj-154-derived"
-        assert result.project_path_derived is True
+        assert result.learning.project_path == UNKNOWN_PROJECT_PATH
+        assert result.project_path_derived is False
 
 
 # ---------------------------------------------------------------------------

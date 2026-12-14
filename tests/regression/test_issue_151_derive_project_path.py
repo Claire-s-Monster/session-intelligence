@@ -75,11 +75,11 @@ async def _seed_prior_session(
 # ---------------------------------------------------------------------------
 
 
-class TestDeriveProjectPathFromPriorSession:
-    async def test_project_name_branch_derives_from_prior_completed_session(self, engine, db):
-        """Issue #151 core scenario: session_log_learning(project_name=X) with
-        no project_path, where a NOT-active prior session for X recorded an
-        absolute path, must derive that path -- not stamp '_unknown_'."""
+class TestNeverBorrowAnotherSessionsPath:
+    """#282 reversed #151's fallback: a new session never adopts the path of
+    another session of the same project_name; it stays unknown."""
+
+    async def test_project_name_branch_does_not_borrow_prior_session_path(self, engine, db):
         project = f"proj-151-{uuid.uuid4().hex[:8]}"
         await _seed_prior_session(db, project, "/home/user/repos/my-project", status="completed")
 
@@ -89,13 +89,9 @@ class TestDeriveProjectPathFromPriorSession:
             project_name=project,
         )
 
-        assert result.learning.project_path == "/home/user/repos/my-project"
-        assert result.learning.project_path != UNKNOWN_PROJECT_PATH
+        assert result.learning.project_path == UNKNOWN_PROJECT_PATH
 
-    async def test_session_name_branch_derives_from_prior_session(self, engine, db):
-        """Branch 2 (session_name + project_name) must derive the same way as
-        branch 3 (project_name alone) -- a brand-new session_name means the
-        resolver hits the create path, which is exactly what's under test."""
+    async def test_session_name_branch_does_not_borrow_prior_session_path(self, engine, db):
         project = f"proj-151-name-{uuid.uuid4().hex[:8]}"
         await _seed_prior_session(db, project, "/home/user/repos/named-project")
 
@@ -106,7 +102,7 @@ class TestDeriveProjectPathFromPriorSession:
             project_name=project,
         )
 
-        assert result.learning.project_path == "/home/user/repos/named-project"
+        assert result.learning.project_path == UNKNOWN_PROJECT_PATH
 
     async def test_no_prior_session_still_uses_sentinel(self, engine, db):
         """Documents the honest limit of the fix: with no prior evidence at
@@ -137,15 +133,11 @@ class TestDeriveProjectPathFromPriorSession:
 
         assert result.learning.project_path == "/home/user/repos/new-location"
 
-    async def test_caller_supplied_relative_path_rejected_derivation_used(self, engine, db):
+    async def test_caller_supplied_relative_path_is_discarded(self, engine, db):
         """A relative caller-supplied project_path is not trustworthy (it
-        would resolve against the SERVER's cwd, not the caller's) and must be
-        discarded by _resolve_session_context in favor of derivation from
-        prior history -- checked on the created session row itself, since
-        that is what _derive_project_path controls. (session_log_learning's
-        own effective_project fallback has a separate, pre-existing quirk of
-        passing a caller-supplied string through verbatim regardless of
-        absoluteness; that quirk is outside issue #151's scope.)"""
+        would resolve against the SERVER's cwd, not the caller's) and is
+        discarded by _resolve_session_context -- checked on the created
+        session row itself. Prior history is not consulted (#282)."""
         project = f"proj-151-relative-{uuid.uuid4().hex[:8]}"
         await _seed_prior_session(db, project, "/home/user/repos/derived-location")
 
@@ -160,4 +152,5 @@ class TestDeriveProjectPathFromPriorSession:
         assert session_id is not None
         stored_session = await db.get_session(session_id)
         assert stored_session is not None
-        assert stored_session["project_path"] == "/home/user/repos/derived-location"
+        assert stored_session["project_path"] != "/home/user/repos/derived-location"
+        assert stored_session["project_path"] in (None, UNKNOWN_PROJECT_PATH)

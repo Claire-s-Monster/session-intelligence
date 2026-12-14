@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from core.project_naming import UNBOUND
-from core.session_engine import SessionIntelligenceEngine
+from core.session_engine import SessionBindingError, SessionIntelligenceEngine
 from models.session_models import UNKNOWN_PROJECT_PATH
 from persistence.sqlite import SQLiteBackend
 
@@ -219,30 +219,25 @@ class TestServerCwdStampedRows:
     async def test_non_hook_bound_server_cwd_row_is_not_healed(self, engine):
         await _seed_server_cwd_row(engine, hook_bound=False)
 
-        result = await engine.session_log_decision(
-            "d", session_id=NATIVE_ID, project_name=OTHER_NAME, project_path=OTHER_PATH
-        )
+        # #282: an explicit, differing project_name now errors (no write).
+        with pytest.raises(SessionBindingError, match="project_name"):
+            await engine.session_log_decision(
+                "d", session_id=NATIVE_ID, project_name=OTHER_NAME, project_path=OTHER_PATH
+            )
 
-        kinds = [w["kind"] for w in result.warnings]
-        assert "project_path_mismatch" in kinds
-        assert "project_name_mismatch" in kinds
         row = await engine.database.get_session(NATIVE_ID)
         assert row["project_path"] == SERVER_CWD
         assert row["project_name"] == "session-intelligence"
 
-    async def test_name_mismatch_reaches_learning_and_notebook(self, engine):
+    async def test_name_mismatch_errors_for_notebook(self, engine):
+        # Learnings are exempt (#23: they carry their own project_name).
         await _seed_server_cwd_row(engine, hook_bound=False)
         kwargs = {"session_id": NATIVE_ID, "project_name": OTHER_NAME, "project_path": OTHER_PATH}
 
-        learning = await engine.session_log_learning(
-            category="pattern", learning_content="l", **kwargs
-        )
-        notebook = await engine.session_create_notebook_async(
-            save_to_file=False, save_to_database=False, **kwargs
-        )
-
-        for result in (learning, notebook):
-            assert "project_name_mismatch" in [w["kind"] for w in result.warnings]
+        with pytest.raises(SessionBindingError):
+            await engine.session_create_notebook_async(
+                save_to_file=False, save_to_database=False, **kwargs
+            )
 
     async def test_notebook_heals_hook_bound_server_cwd_row(self, engine):
         await _seed_server_cwd_row(engine, hook_bound=True)

@@ -850,6 +850,15 @@ class PostgreSQLBackend(BaseDatabaseBackend):
         pool = self._ensure_connected()
         counts: dict[str, int] = {}
         async with pool.acquire() as conn, conn.transaction():
+            # Lock the row and take the scope the entries were written under from
+            # it, so two concurrent rebinds serialize and the second moves the
+            # entries the first left, not a stale in-memory old scope.
+            current = await conn.fetchrow(
+                "SELECT project_name, project_path FROM sessions WHERE id = $1 FOR UPDATE",
+                session_id,
+            )
+            if current is not None:
+                old_name, old_path = current["project_name"], current["project_path"]
             await conn.execute(
                 "UPDATE sessions SET project_name = $1, "
                 "project_path = COALESCE($2::text, project_path) WHERE id = $3",
@@ -862,7 +871,8 @@ class PostgreSQLBackend(BaseDatabaseBackend):
                     f"UPDATE {table} SET project_name = $1, "  # noqa: S608 - constant names
                     "project_path = CASE WHEN $2::text IS NOT NULL AND project_path = $3::text "
                     f"THEN $2::text ELSE project_path END WHERE {session_col} = $4 "
-                    "AND project_name = $5",
+                    "AND (project_name = $5 OR (project_name IS NULL "
+                    "AND project_path = $3::text))",
                     new_name,
                     new_path,
                     old_path,

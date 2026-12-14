@@ -210,9 +210,11 @@ def _derive_cached(resolved: str) -> tuple[str, str | None]:
     if repo and linked:
         folder = _sanitize(linked[0])
         if folder:
-            if _name_tokens(folder) & _name_tokens(repo):
+            if folder != repo and _name_tokens(folder) & _name_tokens(repo):
                 project = folder
             else:
+                # Also taken when the folder equals the repo name, so the
+                # worktree never shares the main checkout's project identity.
                 project = _sanitize(f"{repo}-{folder}") or repo
             return project, (repo if project != repo else None)
     if repo:

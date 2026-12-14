@@ -6,6 +6,7 @@ unified, intelligent system with pattern recognition, optimization, and learning
 capabilities.
 """
 
+import asyncio
 import copy
 import json
 import re
@@ -30,7 +31,7 @@ from core.notebook_windowing import (
     parse_outline,
     validate_window_params,
 )
-from core.project_naming import UNBOUND, derive_project_name
+from core.project_naming import UNBOUND, derive_project_identity, derive_project_name
 from models.session_models import (
     INTERNAL_AGENT_NAMES,
     UNKNOWN_PROJECT_PATH,
@@ -1166,6 +1167,9 @@ class SessionIntelligenceEngine:
         """
 
         if operation == "create":
+            if isinstance(project_name, str):
+                # Store the same trimmed name the projects table will see.
+                project_name = project_name.strip() or None
             create_metadata = dict(metadata or {})
             if not create_metadata.get("project_path") and project_path:
                 # Relative paths would resolve against the server's cwd, not the
@@ -1207,9 +1211,13 @@ class SessionIntelligenceEngine:
             if not project_name and created_path:
                 # Same derivation as session_log_decision; a derived UNBOUND
                 # result is discarded so the row is not hidden behind the sentinel.
-                derived_name = derive_project_name(created_path)
+                derived_name, derived_parent = derive_project_identity(created_path)
                 if derived_name != UNBOUND:
                     project_name = derived_name
+                    # A linked worktree keeps its repository as parent even when
+                    # the caller did not pass parent_project_name.
+                    if parent_project_name is None:
+                        parent_project_name = derived_parent
 
             result = self._create_session(
                 mode,
@@ -1306,37 +1314,44 @@ class SessionIntelligenceEngine:
             changed = True
         # Issue #241: adopting a hook-created (sentinel-path) session
         # with a real path binds it; a real stored path is kept.
+        # The stored scope before any healing: entries still carry it, so the
+        # rebind must move them from here, not from the healed values.
+        orig_name = existing.project_name
+        orig_path = existing.project_path
         if self._heal_session_path(existing, new_path, project_name):
             changed = True
         moved_from: dict[str, str | None] | None = None
-        if project_name and project_name != existing.project_name:
-            if rebind_project:
-                moved_from = {
-                    "project_name": existing.project_name,
-                    "project_path": existing.project_path,
+        if rebind_project and project_name and project_name != orig_name:
+            moved_from = {"project_name": orig_name, "project_path": orig_path}
+            existing.project_name = project_name
+            if new_path:
+                existing.project_path = new_path
+            changed = True
+        elif (
+            not rebind_project
+            and project_name
+            and project_name != existing.project_name
+            and existing.project_name not in (UNBOUND, "unknown")
+        ):
+            warnings.append(
+                {
+                    "kind": "project_name_ignored",
+                    "message": (
+                        f"session {session_id} is bound to project_name="
+                        f"{existing.project_name!r}; caller passed {project_name!r}, "
+                        "which was ignored. Pass rebind_project=true to move the "
+                        "session (and its entries) to the new project."
+                    ),
                 }
-                existing.project_name = project_name
-                if new_path:
-                    existing.project_path = new_path
-                changed = True
-            elif existing.project_name not in (UNBOUND, "unknown"):
-                warnings.append(
-                    {
-                        "kind": "project_name_ignored",
-                        "message": (
-                            f"session {session_id} is bound to project_name="
-                            f"{existing.project_name!r}; caller passed {project_name!r}, "
-                            "which was ignored. Pass rebind_project=true to move the "
-                            "session (and its entries) to the new project."
-                        ),
-                    }
-                )
+            )
         moved_counts: dict[str, int] | None = None
         if changed:
             self.mark_dirty(session_id)
             if self.database:
-                await self.database.save_session(existing.model_dump(mode="python"))
                 if moved_from is not None:
+                    # Rebind first: it moves the session row and its entries in one
+                    # transaction, so a failure leaves nothing half-moved. The
+                    # save_session that follows only persists the other fields.
                     try:
                         moved_counts = await self.database.rebind_session_project(
                             session_id,
@@ -1347,9 +1362,10 @@ class SessionIntelligenceEngine:
                         )
                     except Exception:
                         # Keep the cache in step with the unchanged database rows.
-                        existing.project_name = moved_from["project_name"] or existing.project_name
-                        existing.project_path = moved_from["project_path"] or existing.project_path
+                        existing.project_name = orig_name
+                        existing.project_path = orig_path
                         raise
+                await self.database.save_session(existing.model_dump(mode="python"))
         return SessionResult(
             session_id=session_id,
             operation="create",
@@ -5354,17 +5370,21 @@ class SessionIntelligenceEngine:
         if not self.database:
             return {"status": "error", "message": "No database configured"}
         try:
-            if parent is not None:
-                chain = await self.database.get_project_ancestors(parent)
-                if name in chain:
-                    return {
-                        "status": "error",
-                        "message": (
-                            f"cycle: {name!r} is already an ancestor of {parent!r} "
-                            f"({' -> '.join([parent, *chain])})"
-                        ),
-                    }
-            await self.database.set_project_parent(name, parent, description)
+            # One lock around check + write, so two concurrent calls cannot each
+            # pass the ancestor check and then store a cycle between them.
+            lock = self.__dict__.setdefault("_project_parent_lock", asyncio.Lock())
+            async with lock:
+                if parent is not None:
+                    chain = await self.database.get_project_ancestors(parent)
+                    if name in chain:
+                        return {
+                            "status": "error",
+                            "message": (
+                                f"cycle: {name!r} is already an ancestor of {parent!r} "
+                                f"({' -> '.join([parent, *chain])})"
+                            ),
+                        }
+                await self.database.set_project_parent(name, parent, description)
             return await self._project_view(name)
         except Exception as e:
             debug_logger.error(f"Error in session_set_project_parent: {e}")

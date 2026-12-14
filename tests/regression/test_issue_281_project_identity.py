@@ -280,6 +280,10 @@ class _FakeConn:
     def transaction(self):
         return _FakeTx()
 
+    async def fetchrow(self, query, *args):
+        self.calls.append((query, args))
+        return {"project_name": OLD, "project_path": "/old"}
+
     async def execute(self, query, *args):
         self.calls.append((query, args))
         return "UPDATE 1" if "sessions SET" in query else "UPDATE 3"
@@ -314,16 +318,20 @@ class TestRebindPostgresSql:
         counts = await backend.rebind_session_project(SID, NEW, "/new", OLD, "/old")
 
         assert counts == {"decisions": 3, "session_summaries": 3, "project_learnings": 3}
-        first_sql, first_args = conn.calls[0]
+        lock_sql, lock_args = conn.calls[0]
+        assert "FOR UPDATE" in lock_sql  # concurrent rebinds serialize on the row
+        assert lock_args == (SID,)
+        first_sql, first_args = conn.calls[1]
         assert first_sql.startswith("UPDATE sessions SET project_name = $1")
         assert "ON CONFLICT" not in first_sql
         assert first_args == (NEW, "/new", SID)
-        tables = [c[0].split()[1] for c in conn.calls[1:]]
+        tables = [c[0].split()[1] for c in conn.calls[2:]]
         assert tables == ["decisions", "session_summaries", "project_learnings"]
-        for sql, args in conn.calls[1:]:
-            assert "AND project_name = $5" in sql
+        for sql, args in conn.calls[2:]:
+            assert "project_name = $5" in sql
+            assert "project_name IS NULL" in sql  # legacy NULL-name rows follow the move
             assert args == (NEW, "/new", "/old", SID, OLD)
-        assert "source_session_id = $4" in conn.calls[3][0]
+        assert "source_session_id = $4" in conn.calls[4][0]
 
 
 # --------------------------------------------------------------------- S4
@@ -437,3 +445,47 @@ class TestWorktreeNaming:
         wt = _add_worktree(main, tmp_path, "features")
         created = await engine.session_manage_lifecycle("create", project_path=str(wt))
         assert created.session_data.project_name == "session-intelligence-features"
+        # The repository parent is applied even though the caller sent none.
+        assert created.parent_project_name == "session-intelligence"
+        assert await engine.database.get_project_ancestors("session-intelligence-features") == [
+            "session-intelligence"
+        ]
+
+    @needs_git
+    def test_worktree_folder_equal_to_repo_name_is_not_the_main_project(self, tmp_path):
+        main = _make_repo(tmp_path, "https://github.com/o/some-repo.git")
+        wt = _add_worktree(main, tmp_path, "some-repo")
+        assert derive_project_identity(wt) == ("some-repo-some-repo", "some-repo")
+
+
+@pytest.mark.regression
+class TestReviewFollowUps:
+    async def test_create_trims_project_name(self, engine, paths):
+        created = await engine.session_manage_lifecycle(
+            "create", project_name="  trim-281  ", project_path=paths[0], parent_project_name="p"
+        )
+        assert created.session_data.project_name == "trim-281"
+        assert await engine.database.get_project_ancestors("trim-281") == ["p"]
+
+    async def test_rebind_moves_entries_when_heal_changes_name_first(self, engine, paths):
+        """A sentinel-bound session adopted with a new name still moves its entries."""
+        created = await engine.session_manage_lifecycle(
+            "create", session_id=SID, project_name="_unbound_"
+        )
+        assert created.status == "success"
+        await engine.session_log_learning(
+            category="pattern",
+            learning_content="unbound-learn",
+            trigger_context="t",
+            session_id=SID,
+        )
+        out = await engine.session_manage_lifecycle(
+            "create",
+            session_id=SID,
+            project_name=NEW,
+            project_path=paths[1],
+            rebind_project=True,
+        )
+        assert out.moved_from["project_name"] == "_unbound_"
+        (learning,) = await _rows(engine, "SELECT * FROM project_learnings")
+        assert learning["project_name"] == NEW

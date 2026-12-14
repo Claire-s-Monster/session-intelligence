@@ -829,6 +829,13 @@ class SQLiteBackend(BaseDatabaseBackend):
         conn = self._ensure_connected()
         counts: dict[str, int] = {}
         try:
+            # Take the old scope from the stored row (see the PostgreSQL backend).
+            cursor = await conn.execute(
+                "SELECT project_name, project_path FROM sessions WHERE id = ?", (session_id,)
+            )
+            current = await cursor.fetchone()
+            if current is not None:
+                old_name, old_path = current["project_name"], current["project_path"]
             await conn.execute(
                 "UPDATE sessions SET project_name = ?, "
                 "project_path = COALESCE(?, project_path) WHERE id = ?",
@@ -838,8 +845,9 @@ class SQLiteBackend(BaseDatabaseBackend):
                 cursor = await conn.execute(
                     f"UPDATE {table} SET project_name = ?, "  # noqa: S608 - constant table names
                     "project_path = CASE WHEN ? IS NOT NULL AND project_path = ? "
-                    f"THEN ? ELSE project_path END WHERE {session_col} = ? AND project_name = ?",
-                    (new_name, new_path, old_path, new_path, session_id, old_name),
+                    f"THEN ? ELSE project_path END WHERE {session_col} = ? AND "
+                    "(project_name = ? OR (project_name IS NULL AND project_path = ?))",
+                    (new_name, new_path, old_path, new_path, session_id, old_name, old_path),
                 )
                 counts[table] = cursor.rowcount
             await conn.commit()

@@ -229,12 +229,11 @@ class TestServerCwdStampedRows:
         assert row["project_path"] == SERVER_CWD
         assert row["project_name"] == "session-intelligence"
 
-    async def test_name_mismatch_errors_for_learning_and_notebook(self, engine):
+    async def test_name_mismatch_errors_for_notebook(self, engine):
+        # Learnings are exempt (#23: they carry their own project_name).
         await _seed_server_cwd_row(engine, hook_bound=False)
         kwargs = {"session_id": NATIVE_ID, "project_name": OTHER_NAME, "project_path": OTHER_PATH}
 
-        with pytest.raises(SessionBindingError):
-            await engine.session_log_learning(category="pattern", learning_content="l", **kwargs)
         with pytest.raises(SessionBindingError):
             await engine.session_create_notebook_async(
                 save_to_file=False, save_to_database=False, **kwargs

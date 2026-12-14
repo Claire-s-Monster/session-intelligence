@@ -609,6 +609,8 @@ class SessionIntelligenceEngine:
         row_path: str | None,
         row_metadata: Any = None,
         caller_name: str | None = None,
+        *,
+        enforce_name_match: bool = True,
     ) -> tuple[str | None, str | None, list[dict[str, Any]]]:
         """Reconcile an explicit session's stored binding with the caller's (#241).
 
@@ -624,7 +626,8 @@ class SessionIntelligenceEngine:
         # "unknown", or server-cwd-stamped with a usable caller path) may
         # take the caller's name.
         if (
-            caller_name
+            enforce_name_match
+            and caller_name
             and row_name
             and caller_name != row_name
             and row_name not in (UNBOUND, "unknown")
@@ -675,6 +678,7 @@ class SessionIntelligenceEngine:
         project_path: str | None = None,
         set_current: bool = True,
         require_unique_for: str | None = None,
+        enforce_name_match: bool = True,
     ) -> "ResolvedSessionContext":
         """Resolve a session and tag where its project_path came from (#241).
 
@@ -696,6 +700,7 @@ class SessionIntelligenceEngine:
             project_path=project_path,
             set_current=set_current,
             require_unique_for=require_unique_for,
+            enforce_name_match=enforce_name_match,
         )
         return replace(
             resolved,
@@ -715,6 +720,7 @@ class SessionIntelligenceEngine:
         project_path: str | None = None,
         set_current: bool = True,
         require_unique_for: str | None = None,
+        enforce_name_match: bool = True,
     ) -> "ResolvedSessionContext":
         """Resolve a session ID from a flexible identifier set.
 
@@ -759,6 +765,7 @@ class SessionIntelligenceEngine:
                 existing.get("project_path"),
                 existing.get("metadata"),
                 project_name,
+                enforce_name_match=enforce_name_match,
             )
             # Cache for back-compat; only after reconcile so a rejected
             # (mismatched) call leaves no ambient current session.
@@ -5756,6 +5763,9 @@ class SessionIntelligenceEngine:
                 allow_unbound=allow_unbound,
                 project_path=project_path,
                 require_unique_for="session_log_learning",
+                # #23: learnings carry their own project_name, so an explicit
+                # one overrides the session's instead of raising (#282).
+                enforce_name_match=False,
             )
             resolved_session_id = resolved_ctx.session_id
             # Persist newly-created session to DB if needed

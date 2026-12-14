@@ -817,6 +817,45 @@ class SQLiteBackend(BaseDatabaseBackend):
         await conn.commit()
         return cursor.rowcount > 0
 
+    async def rebind_session_project(
+        self,
+        session_id: str,
+        new_name: str,
+        new_path: str | None,
+        old_name: str | None,
+        old_path: str | None,
+    ) -> dict[str, int]:
+        """Move a session and its old-scope entries to a new project (issue #281)."""
+        conn = self._ensure_connected()
+        counts: dict[str, int] = {}
+        try:
+            # Take the old scope from the stored row (see the PostgreSQL backend).
+            cursor = await conn.execute(
+                "SELECT project_name, project_path FROM sessions WHERE id = ?", (session_id,)
+            )
+            current = await cursor.fetchone()
+            if current is not None:
+                old_name, old_path = current["project_name"], current["project_path"]
+            await conn.execute(
+                "UPDATE sessions SET project_name = ?, "
+                "project_path = COALESCE(?, project_path) WHERE id = ?",
+                (new_name, new_path, session_id),
+            )
+            for table, session_col in transfer.REBIND_TABLES:
+                cursor = await conn.execute(
+                    f"UPDATE {table} SET project_name = ?, "  # noqa: S608 - constant table names
+                    "project_path = CASE WHEN ? IS NOT NULL AND project_path = ? "
+                    f"THEN ? ELSE project_path END WHERE {session_col} = ? AND "
+                    "(project_name = ? OR (project_name IS NULL AND project_path = ?))",
+                    (new_name, new_path, old_path, new_path, session_id, old_name, old_path),
+                )
+                counts[table] = cursor.rowcount
+            await conn.commit()
+        except BaseException:
+            await conn.rollback()
+            raise
+        return counts
+
     async def set_project_parent(
         self, name: str, parent_name: str | None, description: str | None = None
     ) -> dict[str, Any]:

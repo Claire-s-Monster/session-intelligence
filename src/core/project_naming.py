@@ -17,14 +17,15 @@ Derivation order (first non-empty wins):
 3. ``Path(project_path).name``
 4. ``_unbound_`` (only when the path is unusable and git tells us nothing)
 
-Linked worktrees deliberately share the bare repository name (issue #216).
-The feature-worktree workflow (ci-framework, mcp-git, pixi-task,
-session-intelligence) does its work in linked worktrees, so auto-qualifying
-the name per worktree would fragment recall. Anyone who wants a distinct name
-sets ``git config --worktree si.projectName X`` (requires
-``extensions.worktreeConfig=true``) or a repo-wide value for a separate clone.
-The override is cached with the rest of the derivation, so a change takes
-effect on server restart.
+Linked worktrees (``--git-dir`` != ``--git-common-dir``) are named per issue
+#281 (superseding the shared-name rule of #216). With ``repo`` = the steps
+0-2 result (override, origin basename, else the MAIN worktree folder name), a
+linked worktree's project is its own folder name when that shares a token with
+``repo`` (tokens: 3+ chars, case-insensitive, split on ``-``/``_``/``.``),
+otherwise ``<repo>-<folder>``; ``repo`` is its parent project
+(``derive_project_identity``). A main checkout derives ``repo`` with no
+parent. The override is cached with the rest of the derivation, so a change
+takes effect on server restart.
 
 Step 1 leads deliberately. The names already in the database
 (``numba-feedstock``, ``hb-event-bus``, ``staged-recipes``,
@@ -139,58 +140,105 @@ def _read_override(path: Path) -> str | None:
     return value
 
 
-@lru_cache(maxsize=256)
-def _derive_cached(resolved: str) -> str:
-    """Cached derivation keyed on an already-resolved directory path.
+_TOKEN_SPLIT_RE = re.compile(r"[-_.]+")
 
-    The ``si.projectName`` override is read inside this cached function, so
-    changing it takes effect only after a server restart.
 
-    Cached because session creation can happen many times against the same
-    working directory and each miss costs up to two subprocess spawns. A
-    process-lifetime cache is acceptable: a repository's remote changing
-    mid-process is not a case worth paying for on every write.
+def _name_tokens(name: str) -> set[str]:
+    """Case-insensitive name tokens: split on ``-``, ``_``, ``.``; 3+ chars."""
+    return {t for t in _TOKEN_SPLIT_RE.split(name.lower()) if len(t) >= 3}
+
+
+def _linked_worktree_info(path: Path) -> tuple[str, str | None] | None:
+    """``(linked toplevel folder name, main worktree folder name)`` for a linked
+    worktree, else None (main checkout, bare repo, not a repo, git failure).
+
+    Linked means ``--git-dir`` differs from ``--git-common-dir``.
     """
-    path = Path(resolved)
+    out = _run_git(["rev-parse", "--git-dir", "--git-common-dir", "--show-toplevel"], path)
+    lines = out.splitlines() if out else []
+    if len(lines) != 3:
+        return None
+    git_dir, common_dir = (Path(p) if Path(p).is_absolute() else path / p for p in lines[:2])
+    try:
+        if git_dir.resolve() == common_dir.resolve():
+            return None
+        common = common_dir.resolve()
+    except OSError:
+        return None
+    main = common.parent.name if common.name == ".git" else common.name.removesuffix(".git")
+    return Path(lines[2]).name, main or None
 
+
+def _repo_name(path: Path, main_name: str | None) -> str | None:
+    """Repository name: ``si.projectName``, else origin basename, else the main
+    worktree folder name (``main_name``; the toplevel basename for a plain checkout)."""
     override = _read_override(path)
     if override:
         return override
-
     remote_url = _run_git(["remote", "get-url", "origin"], path)
     if remote_url:
         name = repo_name_from_remote_url(remote_url)
         if name:
             return name
-
+    if main_name:
+        return _sanitize(main_name)
     toplevel = _run_git(["rev-parse", "--show-toplevel"], path)
-    if toplevel:
-        name = _sanitize(Path(toplevel).name)
-        if name:
-            return name
+    return _sanitize(Path(toplevel).name) if toplevel else None
+
+
+@lru_cache(maxsize=256)
+def _derive_cached(resolved: str) -> tuple[str, str | None]:
+    """Cached ``(project_name, parent_project_name)`` for a resolved directory.
+
+    A main checkout yields the repository name and no parent. A linked
+    worktree yields its own folder name when that shares a token with the
+    repository name, else ``<repo>-<folder>``, and the repository name as parent
+    (issue #281).
+
+    The ``si.projectName`` override is read inside this cached function, so
+    changing it takes effect only after a server restart.
+
+    Cached because session creation can happen many times against the same
+    working directory and each miss costs up to four subprocess spawns. A
+    process-lifetime cache is acceptable: a repository's remote changing
+    mid-process is not a case worth paying for on every write.
+    """
+    path = Path(resolved)
+
+    linked = _linked_worktree_info(path)
+    repo = _repo_name(path, linked[1] if linked else None)
+    if repo and linked:
+        folder = _sanitize(linked[0])
+        if folder:
+            if folder != repo and _name_tokens(folder) & _name_tokens(repo):
+                project = folder
+            else:
+                # Also taken when the folder equals the repo name, so the
+                # worktree never shares the main checkout's project identity.
+                project = _sanitize(f"{repo}-{folder}") or repo
+            return project, (repo if project != repo else None)
+    if repo:
+        return repo, None
 
     name = _sanitize(path.name)
-    if name:
-        return name
-
-    return UNBOUND
+    return (name, None) if name else (UNBOUND, None)
 
 
-def derive_project_name(project_path: str | Path | None) -> str:
-    """Best-effort project name for ``project_path``.
+def derive_project_identity(project_path: str | Path | None) -> tuple[str, str | None]:
+    """``(project_name, parent_project_name)`` for ``project_path``.
 
-    Never raises and never returns an empty string; callers can use the result
-    directly as a ``project_name``. Returns :data:`UNBOUND` only when the path
-    is missing or yields nothing usable.
+    The parent is the repository name for a linked git worktree, None
+    otherwise. Never raises; the name is :data:`UNBOUND` only when the path is
+    missing or yields nothing usable.
     """
     if not project_path:
-        return UNBOUND
+        return UNBOUND, None
 
     try:
         path = Path(project_path).expanduser().resolve()
     except (OSError, RuntimeError) as exc:
         logger.debug("could not resolve project_path %r: %s", project_path, exc)
-        return UNBOUND
+        return UNBOUND, None
 
     # git needs an existing directory to run in. Probe the path itself, or its
     # immediate parent when the path names a file.
@@ -206,10 +254,20 @@ def derive_project_name(project_path: str | Path | None) -> str:
     probe = path if path.is_dir() else path.parent
 
     if not probe.is_dir():
-        return _sanitize(path.name) or UNBOUND
+        return _sanitize(path.name) or UNBOUND, None
 
     try:
         return _derive_cached(str(probe))
     except Exception as exc:  # pragma: no cover - defensive
         logger.debug("project name derivation failed for %s: %s", probe, exc)
-        return _sanitize(path.name) or UNBOUND
+        return _sanitize(path.name) or UNBOUND, None
+
+
+def derive_project_name(project_path: str | Path | None) -> str:
+    """Best-effort project name for ``project_path``.
+
+    Never raises and never returns an empty string; callers can use the result
+    directly as a ``project_name``. Returns :data:`UNBOUND` only when the path
+    is missing or yields nothing usable.
+    """
+    return derive_project_identity(project_path)[0]

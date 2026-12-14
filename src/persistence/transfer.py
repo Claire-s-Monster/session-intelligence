@@ -54,6 +54,14 @@ _KIND_KEYS = {
     "session": "sessions",
 }
 
+# (table, session-link column) for every table holding a per-row project scope
+# that session rebinding (issue #281) moves along with the session.
+REBIND_TABLES = (
+    ("decisions", "session_id"),
+    ("session_summaries", "session_id"),
+    ("project_learnings", "source_session_id"),
+)
+
 _TOKEN = re.compile(r"%s|@IN\(([\w.]+)\)")
 
 

@@ -17,6 +17,7 @@ import core.project_naming as project_naming
 from core.project_naming import (
     UNBOUND,
     _derive_cached,
+    derive_project_identity,
     derive_project_name,
     repo_name_from_remote_url,
 )
@@ -92,6 +93,8 @@ def test_derive_project_name_remote_wins_and_toplevel_not_relied_on(
         calls.append(args)
         if args[0] == "config":  # si.projectName override (#216): unset
             return None
+        if args[0] == "rev-parse" and "--git-dir" in args:  # linked-worktree probe (#281)
+            return None
         if args[0] == "remote":
             return "https://github.com/Claire-s-Monster/session-intelligence.git"
         raise AssertionError(
@@ -104,7 +107,7 @@ def test_derive_project_name_remote_wins_and_toplevel_not_relied_on(
     result = derive_project_name(str(tmp_path))
 
     assert result == "session-intelligence"
-    assert [c[0] for c in calls] == ["config", "remote"]
+    assert [c[0] for c in calls] == ["rev-parse", "config", "remote"]
 
 
 def test_derive_project_name_falls_back_to_toplevel_when_remote_missing(
@@ -191,5 +194,7 @@ def test_derive_project_name_real_repo_resolves_to_session_intelligence() -> Non
     step of the derivation chain, so the assertion holds in both
     environments."""
     repo_root = Path(__file__).resolve().parents[2]
-    result = derive_project_name(str(repo_root))
-    assert result == "session-intelligence"
+    name, parent = derive_project_identity(str(repo_root))
+    # A main checkout derives the repo name; a linked worktree (#281) derives its
+    # own name with the repo name as parent.
+    assert (parent or name) == "session-intelligence"

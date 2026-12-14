@@ -237,6 +237,25 @@ class DatabaseBackend(Protocol):
         """
         ...
 
+    async def rebind_session_project(
+        self,
+        session_id: str,
+        new_name: str,
+        new_path: str | None,
+        old_name: str | None,
+        old_path: str | None,
+    ) -> dict[str, int]:
+        """Move a session to ``new_name`` (and ``new_path`` if given), issue #281.
+
+        One transaction: an explicit UPDATE of the sessions row (the save_session
+        upsert guards project_name/project_path), plus the entries of THIS
+        session whose own scope equals ``old_name``: decisions and
+        session_summaries override columns, and project_learnings sourced from
+        the session. A moved row's path changes only when it equals
+        ``old_path`` and ``new_path`` is given. Returns rows moved per table.
+        """
+        ...
+
     async def transfer_entries(
         self,
         *,

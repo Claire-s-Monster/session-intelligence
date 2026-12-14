@@ -734,7 +734,11 @@ async def test_register_racing_an_invite_resolves_it(board, db, clock):
 
 
 async def test_push_target_names_the_bound_member_not_a_newer_fork(board, db, clock):
-    """R6: a retained owner's push carries its own uuid, not a newer fork's."""
+    """R6: a retained owner's push targets its own member row, not a newer fork's.
+
+    The target never carries a session_uuid (identity is self-asserted, so it must
+    not be handed to other members).
+    """
     owner = make_caller("lead", ref="l1")
     member = make_caller("helper")
     await board.board_register(caller=member)
@@ -745,7 +749,8 @@ async def test_push_target_names_the_bound_member_not_a_newer_fork(board, db, cl
     assert (await board.board_register(caller=fork))["rebound"] == []
     out = await post(board, member, slug="hb", kind="update", summary="hi")
     (target,) = out["push_to"]
-    assert target["session_uuid"] == owner["session_uuid"]
+    assert [target["member_id"]] == await _member_ids(db, owner)
+    assert "session_uuid" not in target
     assert target["address"] == {"name": "lead", "ref": "l1"}
 
 
@@ -858,8 +863,8 @@ async def _pending_mix(board, db, clock):
     return owner, peer, scratch, owner_row, own_row, seqs, t0
 
 
-def _mine(owed, session_uuid):
-    return [o for o in owed if o["session_uuid"] == session_uuid]
+def _mine(owed, member_id):
+    return [o for o in owed if o["member_id"] == member_id]
 
 
 async def test_reclaim_sends_every_pending_push_of_the_old_row_to_the_digest(board, db, clock):
@@ -942,11 +947,11 @@ async def test_reclaim_leaves_the_surviving_rows_own_pushes_to_deliver(board, db
     """(d) the owner row's pending pushes are untouched and still deliver normally."""
     owner, peer, scratch, owner_row, own_row, seqs, t0 = await _pending_mix(board, db, clock)
     before = await _push_snapshot(db, " WHERE member_id = ?", owner_row)
-    reclaimed = await _reclaim(board, clock, owner, scratch)
+    await _reclaim(board, clock, owner, scratch)
     after = await _push_snapshot(db, " WHERE member_id = ? AND origin_member_id IS NULL", owner_row)
     assert after == before
     clock.t = t0 + timedelta(minutes=30)  # p2's lease and the 15-min window have ended
-    mine = _mine((await board.board_owed(caller=peer))["owed"], reclaimed["session_uuid"])
+    mine = _mine((await board.board_owed(caller=peer))["owed"], owner_row)
     assert sorted((o["seq"], o["member_id"]) for o in mine) == [
         (seqs["p2"], owner_row),
         (seqs["p3"], owner_row),

@@ -178,6 +178,11 @@ def build_board_registry(
         ["caller", "slug"],
         [{"caller": _CALLER_EX, "slug": "hb-compat-event-api", "member_id": 7}],
     )
+    # Exactly one selector: the engine rejects none/both with invalid_params.
+    r["board_remove_member"]["schema"]["oneOf"] = [
+        {"required": ["member"]},
+        {"required": ["member_id"]},
+    ]
     r["board_post"] = _tool(
         wrap,
         engine.board_post,
@@ -194,10 +199,9 @@ def build_board_registry(
         "left out of push_to and bundled into their next push as a suffix "
         "'(+N queued: seq a, b; /board read <slug>)'. Queued pushes the author never sent "
         "are promoted by board_owed once the window ends, and fall back to the digest "
-        "after 30 min. Returns {seq, push_to[{address, member_id, session_uuid, line, "
+        "after 30 min. Returns {seq, push_to[{address, member_id, line, "
         "addressed?, delivery_key}], coalesced_count (= queued)}; send each push_to line with "
-        "SendMessage, then board_mark_pushed. session_uuid is the member row's bound session "
-        "(a newer non-member session with the same name+ref is not the recipient). "
+        "SendMessage, then board_mark_pushed. "
         "delivery_key is stable per delivery, so a "
         "repeated send can be dropped. Each hand-out leases its deliveries for 10 min. "
         "seq is global across boards, not per board. A repeat with the same "
@@ -270,7 +274,7 @@ def build_board_registry(
         wrap,
         engine.board_owed,
         "Round-table board: your own pushes still owed after 10 minutes, as "
-        "[{seq, slug, member_id, session_uuid, address, line, delivery_key}]. Each listed "
+        "[{seq, slug, member_id, address, line, delivery_key}]. Each listed "
         "delivery is "
         "leased to this call for 10 min, so a repeat call does not list it again.",
         caller,

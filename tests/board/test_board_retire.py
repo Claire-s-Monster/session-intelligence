@@ -344,3 +344,37 @@ async def test_retire_racing_a_heartbeat_leaves_the_row(board, db, clock):
         acked = await asyncio.wait_for(acking, timeout=5.0)
     assert (acked["failed"], acked["retired"]) == (1, []), acked
     assert await _member_ids(db, old) == [mid]
+
+
+async def test_retire_racing_a_claimant_rename_leaves_the_row(board, db, clock):
+    """(PG) the newer claimant's session row is locked: a rename in flight keeps the row."""
+    if not isinstance(db, PostgreSQLBackend):
+        pytest.skip("PostgreSQL concurrency only")
+    owner, old, new, mid = await _superseded_setup(board, db, clock)
+    out = await post(board, owner, slug=SLUG, kind="decided", summary="d")
+    async with db.board_tx() as renaming:  # the claimant's name change, held open
+        await renaming.execute(
+            "UPDATE board_sessions SET session_name = ? WHERE session_uuid = ?",
+            "someone-else",
+            new["session_uuid"],
+        )
+        acking = asyncio.create_task(
+            board.board_mark_pushed(caller=owner, seq=out["seq"], failed=[mid])
+        )
+        acked = await asyncio.wait_for(acking, timeout=5.0)
+    assert (acked["failed"], acked["retired"]) == (1, []), acked
+    assert await _member_ids(db, old) == [mid]
+
+
+# ------------------------------------------------------------------ (h) no uuid leak
+
+
+async def test_push_to_and_owed_never_expose_a_recipient_session_uuid(board, db, clock):
+    owner, old, _new, _mid = await _superseded_setup(board, db, clock)
+    out = await post(board, old, slug=SLUG, kind="update", summary="u")
+    assert out["push_to"], out
+    clock.advance(minutes=20)
+    owed = (await board.board_owed(caller=old))["owed"]
+    for payload in (out["push_to"], owed):
+        text = repr(payload)
+        assert owner["session_uuid"] not in text and "session_uuid" not in text, payload

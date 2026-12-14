@@ -614,7 +614,6 @@ class BoardEngine:
             target = PushTarget(
                 address=_address(row["name"], row["ref"]),
                 member_id=row["ack_id"],
-                session_uuid=row["member_uuid"],
                 line=line,
                 addressed=addressed,
                 delivery_key=f"board-push-{row['push_id']}",
@@ -1715,10 +1714,16 @@ class BoardEngine:
     async def _newer_claim(
         tx: BoardTx, member: dict[str, Any], seen_at: datetime | None, now: datetime
     ) -> bool:
-        """Another uuid holds a live claim on the member's name, newer than its last sighting."""
+        """Another uuid holds a live claim on the member's name, newer than its last sighting.
+
+        The claimant rows are read under SKIP LOCKED (PG) and held until this
+        transaction ends, so a claimant cannot rename between this read and the
+        removal; a claimant row locked by a concurrent call is skipped, which
+        counts as no claim (the row is then not retired as superseded).
+        """
         rows = await tx.fetch(
             "SELECT name_seen_at FROM board_sessions WHERE session_name = ? "
-            "AND session_uuid <> ? AND name_seen_at > ?",
+            "AND session_uuid <> ? AND name_seen_at > ?" + tx.skip_locked,
             member["name"],
             member["session_uuid"],
             now - LIVE_SESSION_WINDOW,
@@ -1872,7 +1877,6 @@ class BoardEngine:
                 "seq": row["post_seq"],
                 "slug": row["slug"],
                 "member_id": target.member_id,
-                "session_uuid": target.session_uuid,
                 "address": target.address.model_dump(),
                 "line": target.line,
                 "delivery_key": target.delivery_key,

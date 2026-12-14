@@ -56,7 +56,8 @@ _ERRORS = (
     "Errors return status=error with a `code` (non-exhaustive): invalid_caller, "
     "invalid_params, invalid_kind, invalid_refs, unknown_board, unknown_post, "
     "unknown_address, board_closed, not_member, not_owner, not_author, already_owner, "
-    "owner_must_transfer, not_needs_user, slug_taken, over_length, ambiguous_address, stale_member."
+    "owner_must_transfer, not_needs_user, slug_taken, over_length, ambiguous_address, "
+    "stale_member, cannot_remove_owner."
 )
 
 _CALLER_EX = {"session_uuid": "0a1b2c3d-0000-4000-8000-000000000001", "session_name": "event-bus"}
@@ -160,6 +161,23 @@ def build_board_registry(
         ["caller", "slug"],
         [{"caller": _CALLER_EX, "slug": "hb-compat-event-api"}],
     )
+    r["board_remove_member"] = _tool(
+        wrap,
+        engine.board_remove_member,
+        "Round-table board: the owner removes another member row (e.g. a dead same-name "
+        "session), exactly as board_leave removes one's own: its pending pushes are "
+        "cancelled. Pass member {name, ref?} or member_id (from board_status). Errors: "
+        "not_owner, cannot_remove_owner, not_member, ambiguous_address (lists matches "
+        "[{member_id, ref}]). Returns {removed: {member_id, name, ref}}.",
+        {
+            **caller,
+            "slug": SLUG_SCHEMA,
+            "member": ADDRESS_SCHEMA,
+            "member_id": {"type": "integer"},
+        },
+        ["caller", "slug"],
+        [{"caller": _CALLER_EX, "slug": "hb-compat-event-api", "member_id": 7}],
+    )
     r["board_post"] = _tool(
         wrap,
         engine.board_post,
@@ -234,7 +252,11 @@ def build_board_registry(
         "Round-table board: the post's author reports which push_to member_ids were sent or "
         "failed (failed receivers fall back to the digest). Pass member_id exactly as the "
         "hand-out returned it: it is the delivery's ack key. An ack for a delivery an "
-        "owner reclaim already sent to the digest succeeds and changes nothing.",
+        "owner reclaim already sent to the digest succeeds and changes nothing. A failed "
+        "non-owner row is retired (removed as on board_leave) when its session is unseen "
+        "since the failure and a newer live session claims its name (superseded), or its "
+        "last 3 settled pushes all failed with no sighting since (repeated_failure). "
+        "Returns {seq, sent, failed, retired: [{member_id, name, ref, reason}]}.",
         {
             **caller,
             "seq": {"type": "integer"},
@@ -288,7 +310,8 @@ def build_board_registry(
     r["board_status"] = _tool(
         wrap,
         engine.board_status,
-        "Round-table board user view: open boards, members (name, role, project_path, unread), "
+        "Round-table board user view: open boards, members (member_id, name, ref, role, live, "
+        "project_path, unread; live = joined and its session claimed the name within 3 days), "
         "open blocked posts, unresolved needs_user posts and needs_user_open.",
         {},
         [],

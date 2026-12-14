@@ -9,7 +9,10 @@ PostgreSQL lock order, on every write path: the caller's board_sessions row,
 then session-name advisory locks (sorted; register and invite only), then
 board rows (ascending id), then member rows (ascending id), then push rows.
 The lazy sweep runs in its own short transaction and skips locked rows, so it
-never holds push-row locks while another statement waits.
+never holds push-row locks while another statement waits. The one lock taken
+out of that order, another session's board_sessions row when an ack retires a
+dead member row, is SKIP LOCKED: it never waits, and a row it cannot take is
+left in place.
 """
 
 from __future__ import annotations
@@ -51,6 +54,9 @@ OWED_VISIBLE_AFTER = timedelta(minutes=10)
 OWNER_GONE_AFTER = timedelta(days=3)
 STALE_AFTER = timedelta(days=7)
 LIVE_SESSION_WINDOW = timedelta(days=3)
+# A non-owner member row whose last this many settled pushes all failed, with
+# no sign of life from its session since the first of them, is retired.
+RETIRE_AFTER_FAILURES = 3
 # A handed-out delivery is leased to that hand-out; replay and board_owed skip it
 # until the lease ends (the same 10 minutes after which board_owed lists it).
 PUSH_LEASE = OWED_VISIBLE_AFTER
@@ -112,6 +118,15 @@ _OWNER_PUSH_SQL = (
 _OWNER_PUSH_AT = "COALESCE(pu.sent_at, pu.created_at)"
 
 
+def _seen_since(seen_at: datetime | None, failed_at: datetime | None) -> bool:
+    """True when a session's last_seen_at is strictly after a push outcome time.
+
+    The outcome time is _OWNER_PUSH_AT (a failed ack's sent_at, else the legacy
+    created_at); an unknown time on either side is no sign of life.
+    """
+    return seen_at is not None and failed_at is not None and seen_at > failed_at
+
+
 def _owner_gone_reason(
     seen_at: datetime | None, push_state: str | None, push_at: datetime | None, now: datetime
 ) -> str:
@@ -119,7 +134,7 @@ def _owner_gone_reason(
     last push with no sign of life from the owner's session since that failure."""
     if seen_at is not None and now - seen_at > OWNER_GONE_AFTER:
         return f"{_days(now - seen_at)}d"
-    if push_state == "failed" and (seen_at is None or push_at is None or seen_at <= push_at):
+    if push_state == "failed" and not _seen_since(seen_at, push_at):
         return "push failed"
     return ""
 
@@ -1368,6 +1383,65 @@ class BoardEngine:
         return {"status": "success", "left": slug}
 
     @_guard
+    async def board_remove_member(
+        self,
+        caller: dict[str, Any],
+        slug: str,
+        member: dict[str, Any] | None = None,
+        member_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Owner-only: remove another member row, exactly as board_leave removes one's own."""
+        c = _caller(caller)
+        if (member is None) == (member_id is None):
+            raise BoardError("invalid_params", "pass exactly one of member or member_id")
+        if member_id is not None and type(member_id) is not int:
+            raise BoardError("invalid_params", "member_id must be an integer")
+        addr = BoardAddress.model_validate(member) if member is not None else None
+        now = self.now()
+        async with self._session(c, now) as tx:
+            board = await self._board(tx, slug, lock=True)
+            if board["owner_uuid"] != c.session_uuid:
+                raise BoardError("not_owner", "only the board owner may remove members")
+            target = await self._removal_target(tx, board, addr, member_id)
+            if target["role"] == "owner" or target["session_uuid"] == board["owner_uuid"]:
+                raise BoardError(
+                    "cannot_remove_owner",
+                    "the owner row cannot be removed; run board_transfer_owner first",
+                )
+            await self._remove_member(tx, int(target["id"]))
+        removed = {"member_id": target["id"], "name": target["name"], "ref": target["ref"]}
+        return {"status": "success", "removed": removed}
+
+    async def _removal_target(
+        self,
+        tx: BoardTx,
+        board: dict[str, Any],
+        addr: BoardAddress | None,
+        member_id: int | None,
+    ) -> dict[str, Any]:
+        """The one member row (any role) named by id or by current name (+ref), row-locked."""
+        if addr is None:
+            sql = _MEMBER_SELECT + "WHERE m.board_id = ? AND m.id = ?"
+            args: list[Any] = [board["id"], member_id]
+        else:
+            sql = _MEMBER_SELECT + f"WHERE m.board_id = ? AND {_MEMBER_NAME} = ?"
+            args = [board["id"], addr.name]
+            if addr.ref:
+                sql += f" AND {_MEMBER_REF} = ?"
+                args.append(addr.ref)
+        found = await tx.fetch(sql + " ORDER BY m.id" + tx.for_update, *args)
+        what = f"member {member_id}" if addr is None else f"'{_label(addr)}'"
+        if not found:
+            raise BoardError("not_member", f"{what} is not a member of board '{board['slug']}'")
+        if len(found) > 1:
+            raise BoardError(
+                "ambiguous_address",
+                f"{len(found)} member rows match {what}; pass ref or member_id",
+                matches=[{"member_id": r["id"], "ref": r["ref"]} for r in found],
+            )
+        return found[0]
+
+    @_guard
     async def board_post(
         self,
         caller: dict[str, Any],
@@ -1535,6 +1609,7 @@ class BoardEngine:
                     *sent_ids,
                 )
                 await self._resolve_bundled(tx, carriers, "sent", now)
+            retired: list[dict[str, Any]] = []
             if failed_ids:
                 marks = ", ".join("?" for _ in failed_ids)
                 carriers = await self._owed_ids(tx, seq, marks, failed_ids)
@@ -1548,7 +1623,111 @@ class BoardEngine:
                 )
                 await self._resolve_bundled(tx, carriers, "failed", now)
                 await self._release_throttle(tx, carriers)
-        return {"status": "success", "seq": seq, "sent": n_sent, "failed": n_failed}
+                retired = await self._retire_dead(tx, post["board_id"], carriers, c, now)
+        return {
+            "status": "success",
+            "seq": seq,
+            "sent": n_sent,
+            "failed": n_failed,
+            "retired": retired,
+        }
+
+    async def _retire_dead(
+        self,
+        tx: BoardTx,
+        board_id: int,
+        carriers: list[int],
+        caller: BoardCaller,
+        now: datetime,
+    ) -> list[dict[str, Any]]:
+        """Retire the non-owner rows whose just-failed push shows them dead (#277).
+
+        The rows were row-locked by board_mark_pushed (PG) and are re-read here,
+        so a row a concurrent ack already retired is skipped. Removal is
+        board_leave's (_remove_member).
+        """
+        if not carriers:
+            return []
+        marks = ", ".join("?" for _ in carriers)
+        failed_rows = await tx.fetch(
+            f"SELECT DISTINCT member_id FROM board_pushes WHERE id IN ({marks}) "  # noqa: S608
+            "AND state = 'failed' ORDER BY member_id",
+            *carriers,
+        )
+        board = await tx.fetchrow("SELECT owner_uuid FROM board_boards WHERE id = ?", board_id)
+        owner_uuid = board["owner_uuid"] if board else None
+        retired: list[dict[str, Any]] = []
+        for row in failed_rows:
+            member = await tx.fetchrow(_MEMBER_SELECT + "WHERE m.id = ?", row["member_id"])
+            if member is None or member["role"] == "owner":
+                continue
+            if member["session_uuid"] in (None, caller.session_uuid, owner_uuid):
+                continue
+            reason = await self._retire_reason(tx, member, now)
+            if reason is None:
+                continue
+            await self._remove_member(tx, int(member["id"]))
+            retired.append(
+                {
+                    "member_id": member["id"],
+                    "name": member["name"],
+                    "ref": member["ref"],
+                    "reason": reason,
+                }
+            )
+        return retired
+
+    async def _retire_reason(
+        self, tx: BoardTx, member: dict[str, Any], now: datetime
+    ) -> str | None:
+        """'superseded', 'repeated_failure' or None for a member whose push just failed.
+
+        The bound session's registry row is read under a SKIP LOCKED row lock
+        (PG): a heartbeat or call of that session holds it while it records a
+        sighting, so a row whose session is being seen right now is never
+        retired, and the lock never waits (see the module docstring). Once
+        taken, no sighting can commit until this transaction does.
+        """
+        seen = await tx.fetchrow(
+            "SELECT last_seen_at FROM board_sessions WHERE session_uuid = ?" + tx.skip_locked,
+            member["session_uuid"],
+        )
+        if seen is None:
+            return None
+        seen_at = as_datetime(seen["last_seen_at"])
+        # The failure just recorded carries sent_at = now.
+        if not _seen_since(seen_at, now) and await self._newer_claim(tx, member, seen_at, now):
+            return "superseded"
+        settled = await tx.fetch(
+            f"SELECT pu.state, {_OWNER_PUSH_AT} AS at FROM board_pushes pu "
+            "WHERE pu.member_id = ? AND pu.state IN ('sent', 'failed') "
+            f"AND pu.bundled_into IS NULL ORDER BY {_OWNER_PUSH_AT} DESC, pu.id DESC LIMIT ?",
+            member["id"],
+            RETIRE_AFTER_FAILURES,
+        )
+        if len(settled) < RETIRE_AFTER_FAILURES or any(r["state"] != "failed" for r in settled):
+            return None
+        stamps = [at for at in (as_datetime(r["at"]) for r in settled) if at is not None]
+        earliest = min(stamps, default=None)
+        return None if _seen_since(seen_at, earliest) else "repeated_failure"
+
+    @staticmethod
+    async def _newer_claim(
+        tx: BoardTx, member: dict[str, Any], seen_at: datetime | None, now: datetime
+    ) -> bool:
+        """Another uuid holds a live claim on the member's name, newer than its last sighting."""
+        rows = await tx.fetch(
+            "SELECT name_seen_at FROM board_sessions WHERE session_name = ? "
+            "AND session_uuid <> ? AND name_seen_at > ?",
+            member["name"],
+            member["session_uuid"],
+            now - LIVE_SESSION_WINDOW,
+        )
+        for r in rows:
+            claimed = as_datetime(r["name_seen_at"])
+            if claimed is not None and (seen_at is None or claimed > seen_at):
+                return True
+        return False
 
     @staticmethod
     async def _release_throttle(tx: BoardTx, carriers: list[int]) -> None:
@@ -1914,7 +2093,8 @@ class BoardEngine:
                 STATUS_LIMIT,
             )
             members = await tx.fetch(
-                f"SELECT m.board_id, m.role, {_MEMBER_NAME} AS name, "
+                f"SELECT m.id, m.board_id, m.role, {_MEMBER_NAME} AS name, "
+                f"{_MEMBER_REF} AS ref, m.session_uuid, s.name_seen_at AS claimed_at, "
                 "s.project_path AS project_path, "
                 "(SELECT COUNT(*) FROM board_posts p WHERE p.board_id = m.board_id "
                 "AND p.seq > m.last_read_seq "
@@ -1958,12 +2138,20 @@ class BoardEngine:
                 "created_at": as_iso(r["created_at"]),
             }
 
+        live_after = now - LIVE_SESSION_WINDOW
         by_board: dict[int, list[dict[str, Any]]] = {}
         for m in members:
+            # Live: a joined row whose bound session claimed its name within the
+            # window (_resolve's rule); invited and unbound rows are never live.
+            joined = m["session_uuid"] is not None and m["role"] in ("owner", "member")
+            claimed = as_datetime(m["claimed_at"]) if joined else None
             by_board.setdefault(m["board_id"], []).append(
                 {
+                    "member_id": m["id"],
                     "name": m["name"],
+                    "ref": m["ref"],
                     "role": m["role"],
+                    "live": claimed is not None and claimed > live_after,
                     "project_path": m["project_path"],
                     "unread": int(m["unread"]) if m["role"] in ("owner", "member") else 0,
                 }

@@ -72,6 +72,7 @@ from transport.security import (
     get_origin_validation_middleware,
     validate_api_key,
 )
+from transport.session_reaper import SessionReaper
 from transport.stall_monitor import StallMonitor
 from utils.token_limiter import apply_token_limits
 
@@ -190,6 +191,7 @@ class HTTPSessionIntelligenceServer:
         self.lean_interface: LeanMCPInterface | None = None
         self.mcp_session_manager: MCPSessionManager | None = None
         self.mcp_session_pruner: MCPSessionPruner | None = None
+        self.session_reaper: SessionReaper | None = None
         self.notification_manager: NotificationManager | None = None
 
         # Change detection for _persist_sessions_to_database (issue #67): skips
@@ -280,11 +282,15 @@ class HTTPSessionIntelligenceServer:
 
         self.stall_monitor.start()
         self.mcp_session_pruner.start()
+        # Issue #283: repeat the startup session sweep for the server's lifetime.
+        self.session_reaper = SessionReaper(self.database)
+        self.session_reaper.start()
         logger.info("Session Intelligence HTTP server ready")
 
         yield
 
         logger.info("Shutting down HTTP server")
+        await self.session_reaper.stop()
         await self.mcp_session_pruner.stop()
         await self.stall_monitor.stop()
         await self._persist_full_walk_at_shutdown(app)

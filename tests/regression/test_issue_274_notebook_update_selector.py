@@ -342,6 +342,52 @@ async def test_create_if_missing_unknown_session_still_creates_nothing(engine, d
     assert await _session_count(db) == before
 
 
+async def test_create_if_missing_allows_empty_replace_body(engine, db, tag):
+    await _seed_session(db, f"s-{tag}", f"p-{tag}")
+    result = await engine.session_update_notebook(
+        session_id=f"s-{tag}", body="", create_if_missing=True
+    )
+    assert result["status"] == "success", result
+    assert result["created"] is True
+    assert (await db.get_session_summary(f"s-{tag}"))["authored_body"] == ""
+
+
+async def test_missing_notebook_hint_names_supported_modes(engine, db, tag):
+    await _seed_session(db, f"s-{tag}", f"p-{tag}")
+    result = await engine.session_update_notebook(
+        session_id=f"s-{tag}", body="X", mode="insert_after_section", section="A"
+    )
+    assert result["status"] == "error"
+    assert "replace or append" in result["message"]
+
+
+# --- scope / ambient-state hygiene (PR #275 review) ---------------------------
+
+
+@pytest.mark.parametrize("field", ["project_name", "session_name"])
+@pytest.mark.parametrize("blank", ["", "   "])
+async def test_blank_scope_is_rejected_and_writes_nothing(engine, db, tag, field, blank):
+    await _seed(db, f"a-{tag}", f"Alpha {tag}", f"p-{tag}")
+    result = await engine.session_update_notebook(**{field: blank}, session_id=None, body="NEW")
+    assert result["status"] == "error"
+    assert "must not be blank" in result["message"]
+    assert await _body(db, f"a-{tag}") == BODY
+
+
+async def test_update_never_changes_ambient_current_session(engine, db, tag):
+    await _seed(db, f"a-{tag}", f"Alpha {tag}", f"p-{tag}")
+    await _seed(db, f"b-{tag}", f"Beta {tag}", f"p-{tag}")
+    engine._current_session_id = f"b-{tag}"
+    for selector in (
+        {"session_id": f"a-{tag}"},
+        {"project_name": f"p-{tag}"},
+        {"match_title": f"Alpha {tag}"},
+    ):
+        result = await engine.session_update_notebook(body="NEW", **selector)
+        assert result["status"] == "success", result
+        assert engine._current_session_id == f"b-{tag}", selector
+
+
 # --- schema -----------------------------------------------------------------
 
 

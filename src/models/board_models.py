@@ -50,11 +50,8 @@ class PushTarget(BaseModel):
 
     address: BoardAddress
     member_id: int
-    # The uuid the member row is bound to (None for an unresolved invite). The
-    # address is that uuid's current name+ref; a newer session claiming the same
-    # name+ref (a --continue fork that is not a member) is NOT the recipient, so
-    # a transport that can tell sessions apart delivers to this uuid only.
-    session_uuid: str | None = None
+    # No session_uuid here: caller identity is self-asserted board-wide, so a
+    # recipient's uuid (the owner's included) must never reach other members.
     line: str
     addressed: bool | None = None
     # Stable per delivery (one push row): the same key on every hand-out, so a

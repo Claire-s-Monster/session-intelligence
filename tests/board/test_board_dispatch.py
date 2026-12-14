@@ -27,6 +27,7 @@ BOARD_TOOLS = {
     "board_invite",
     "board_join",
     "board_leave",
+    "board_remove_member",
     "board_post",
     "board_mark_pushed",
     "board_owed",

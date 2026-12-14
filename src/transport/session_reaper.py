@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import os
 from typing import TYPE_CHECKING
 
@@ -28,7 +29,7 @@ def _env_float(name: str, default: float) -> float:
         value = float(raw)
     except ValueError:
         return default
-    return value if value > 0 else default
+    return value if math.isfinite(value) and value > 0 else default
 
 
 class SessionReaper:
@@ -44,7 +45,7 @@ class SessionReaper:
         self._task: asyncio.Task[None] | None = None
 
     async def reap_once(self) -> int:
-        """Run one sweep. Never raises."""
+        """Run one sweep (sessions, then stale executions). Never raises."""
         try:
             reaped = await self._database.reap_abandoned_sessions()
         except Exception:
@@ -52,6 +53,13 @@ class SessionReaper:
             return 0
         if reaped:
             logger.info(f"Reaped {reaped} abandoned session(s) (status: active -> abandoned)")
+        try:
+            reaped_executions = await self._database.reap_stale_executions()
+        except Exception:
+            logger.warning("Periodic stale-execution reap failed", exc_info=True)
+        else:
+            if reaped_executions:
+                logger.info(f"Reaped {reaped_executions} stale execution(s)")
         return reaped
 
     def start(self) -> None:

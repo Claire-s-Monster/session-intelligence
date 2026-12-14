@@ -388,6 +388,17 @@ async def test_update_never_changes_ambient_current_session(engine, db, tag):
         assert engine._current_session_id == f"b-{tag}", selector
 
 
+async def test_resolver_set_current_false_never_assigns_ambient(engine, db, tag):
+    await _seed(db, f"a-{tag}", f"Alpha {tag}", f"p-{tag}")
+    engine._current_session_id = "sentinel"
+    for kwargs in ({"session_id": f"a-{tag}"}, {"project_name": f"p-{tag}"}):
+        await engine._resolve_session_context(create_if_missing=False, set_current=False, **kwargs)
+        assert engine._current_session_id == "sentinel", kwargs
+    # Default behaviour for other callers is unchanged.
+    await engine._resolve_session_context(session_id=f"a-{tag}")
+    assert engine._current_session_id == f"a-{tag}"
+
+
 # --- schema -----------------------------------------------------------------
 
 

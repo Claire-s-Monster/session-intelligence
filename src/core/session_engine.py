@@ -639,8 +639,12 @@ class SessionIntelligenceEngine:
         allow_unbound: bool = False,
         create_if_missing: bool = True,
         project_path: str | None = None,
+        set_current: bool = True,
     ) -> "ResolvedSessionContext":
         """Resolve a session and tag where its project_path came from (#241).
+
+        ``set_current=False`` keeps the resolver from caching the result in the
+        process-wide ``_current_session_id`` (read-only callers, issue #274).
 
         ``project_path_source``: "caller" if the resolved path is the one the
         caller passed, "unknown" for the sentinel/no path, else "derived".
@@ -652,6 +656,7 @@ class SessionIntelligenceEngine:
             allow_unbound=allow_unbound,
             create_if_missing=create_if_missing,
             project_path=project_path,
+            set_current=set_current,
         )
         return replace(
             resolved,
@@ -669,6 +674,7 @@ class SessionIntelligenceEngine:
         allow_unbound: bool = False,
         create_if_missing: bool = True,
         project_path: str | None = None,
+        set_current: bool = True,
     ) -> "ResolvedSessionContext":
         """Resolve a session ID from a flexible identifier set.
 
@@ -707,7 +713,8 @@ class SessionIntelligenceEngine:
             if existing is None:
                 raise ValueError(f"session_id={session_id!r} not found in database")
             # Cache for back-compat
-            self._current_session_id = session_id
+            if set_current:
+                self._current_session_id = session_id
             row_name, row_path, warnings = await self._reconcile_caller_path(
                 session_id,
                 safe_project_path,
@@ -732,7 +739,8 @@ class SessionIntelligenceEngine:
                 session_name, project_name=project_name
             )
             if match is not None:
-                self._current_session_id = match["id"]
+                if set_current:
+                    self._current_session_id = match["id"]
                 return ResolvedSessionContext(
                     session_id=match["id"],
                     project_name=match.get("project_name"),
@@ -798,7 +806,8 @@ class SessionIntelligenceEngine:
                         match = legacy
                         path_scope = {}
                 if match is not None:
-                    self._current_session_id = match["id"]
+                    if set_current:
+                        self._current_session_id = match["id"]
                     return ResolvedSessionContext(
                         session_id=match["id"],
                         project_name=match.get("project_name"),
@@ -4774,7 +4783,10 @@ class SessionIntelligenceEngine:
         resolved_by = "session_id" if session_id is not None else "session_name"
         if session_id is None and session_name is not None:
             resolved = await self._resolve_session_context(
-                session_name=session_name, project_name=project_name, create_if_missing=False
+                session_name=session_name,
+                project_name=project_name,
+                create_if_missing=False,
+                set_current=False,
             )
             session_id = resolved.session_id
         if match_title is not None:
@@ -4782,7 +4794,7 @@ class SessionIntelligenceEngine:
             return sid, resolved_by if session_id is not None else "match_title", error
         if session_id is not None:
             resolved = await self._resolve_session_context(
-                session_id=session_id, create_if_missing=False
+                session_id=session_id, create_if_missing=False, set_current=False
             )
             return resolved.session_id, resolved_by, None
         if project_name is not None:
@@ -4792,7 +4804,7 @@ class SessionIntelligenceEngine:
             if rows:
                 return rows[0]["session_id"], "project_name", None
             resolved = await self._resolve_session_context(
-                project_name=project_name, create_if_missing=False
+                project_name=project_name, create_if_missing=False, set_current=False
             )
             return resolved.session_id, "project_name", None
         if allow_unbound:
@@ -4869,17 +4881,12 @@ class SessionIntelligenceEngine:
                 return {"status": "error", "message": f"{label} must not be blank"}
         if self.database is None:
             return {"status": "error", "message": "No database configured"}
-        # The resolver caches whatever it resolves in the process-wide
-        # _current_session_id; updating a notebook must never retarget later
-        # contextless calls (session-scope bug class #72/#74/#77), so restore.
-        ambient_session_id = self._current_session_id
         try:
-            try:
-                session_id, resolved_by, error = await self._resolve_notebook_update_target(
-                    session_id, session_name, project_name, match_title, allow_unbound
-                )
-            finally:
-                self._current_session_id = ambient_session_id
+            # Target resolution passes set_current=False: updating a notebook must
+            # never touch the process-wide _current_session_id (bug class #72/#74/#77).
+            session_id, resolved_by, error = await self._resolve_notebook_update_target(
+                session_id, session_name, project_name, match_title, allow_unbound
+            )
             if error is not None or session_id is None:
                 return error or {"status": "error", "message": "No session found"}
 

@@ -1023,15 +1023,16 @@ class LeanMCPInterface:
                 "Update the caller-authored body and/or title of an existing session "
                 "notebook. "
                 "**SYSTEM**: session — project-scoped work history. "
-                "**TIER**: notebook — amends the authored narrative in place rather "
-                "than regenerating it; the compiled sections already stored on the "
-                "notebook are left untouched. Use this to append findings or correct "
-                "the title on a notebook already created via session_create_notebook. "
+                "**TIER**: notebook — amends the authored narrative in place; compiled "
+                "sections are left untouched. Never creates a session. "
                 "mode=append or insert_after_section(+section) adds to the body "
                 "instead of replacing it. "
-                "**DISCIPLINE**: pass at least one of session_id, session_name, or "
-                "project_name, and at least one of body or title. Use allow_unbound=true "
-                "to opt into the legacy unbound fallback (deprecated)."
+                "**DISCIPLINE**: pass session_id, session_name, project_name or "
+                "match_title (title substring; ambiguous/no match errors), and at least "
+                "one of body or title (title sets the NEW title). create_if_missing=true "
+                "creates the notebook when the session has none. The result reports the "
+                "title/session_id updated and resolved_by (warns when project_name "
+                "alone picked it)."
             ),
             "schema": {
                 "type": "object",
@@ -1086,6 +1087,22 @@ class LeanMCPInterface:
                             "Heading to insert after; required iff mode=insert_after_section. "
                             "Case-insensitive; exact match first, then unique substring. A "
                             "missing/ambiguous section errors (listing headings), writes nothing."
+                        ),
+                    },
+                    "match_title": {
+                        "type": "string",
+                        "description": (
+                            "Selector: case-insensitive substring of the notebook title to "
+                            "update (scoped by project_name when given). Distinct from "
+                            "title, which sets the new title. No match or >1 match errors."
+                        ),
+                    },
+                    "create_if_missing": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": (
+                            "Create the notebook (mode replace/append, body required) when "
+                            "the resolved session exists but has none."
                         ),
                     },
                 },

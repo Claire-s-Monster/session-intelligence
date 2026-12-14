@@ -639,8 +639,12 @@ class SessionIntelligenceEngine:
         allow_unbound: bool = False,
         create_if_missing: bool = True,
         project_path: str | None = None,
+        set_current: bool = True,
     ) -> "ResolvedSessionContext":
         """Resolve a session and tag where its project_path came from (#241).
+
+        ``set_current=False`` keeps the resolver from caching the result in the
+        process-wide ``_current_session_id`` (read-only callers, issue #274).
 
         ``project_path_source``: "caller" if the resolved path is the one the
         caller passed, "unknown" for the sentinel/no path, else "derived".
@@ -652,6 +656,7 @@ class SessionIntelligenceEngine:
             allow_unbound=allow_unbound,
             create_if_missing=create_if_missing,
             project_path=project_path,
+            set_current=set_current,
         )
         return replace(
             resolved,
@@ -669,6 +674,7 @@ class SessionIntelligenceEngine:
         allow_unbound: bool = False,
         create_if_missing: bool = True,
         project_path: str | None = None,
+        set_current: bool = True,
     ) -> "ResolvedSessionContext":
         """Resolve a session ID from a flexible identifier set.
 
@@ -707,7 +713,8 @@ class SessionIntelligenceEngine:
             if existing is None:
                 raise ValueError(f"session_id={session_id!r} not found in database")
             # Cache for back-compat
-            self._current_session_id = session_id
+            if set_current:
+                self._current_session_id = session_id
             row_name, row_path, warnings = await self._reconcile_caller_path(
                 session_id,
                 safe_project_path,
@@ -732,7 +739,8 @@ class SessionIntelligenceEngine:
                 session_name, project_name=project_name
             )
             if match is not None:
-                self._current_session_id = match["id"]
+                if set_current:
+                    self._current_session_id = match["id"]
                 return ResolvedSessionContext(
                     session_id=match["id"],
                     project_name=match.get("project_name"),
@@ -798,7 +806,8 @@ class SessionIntelligenceEngine:
                         match = legacy
                         path_scope = {}
                 if match is not None:
-                    self._current_session_id = match["id"]
+                    if set_current:
+                        self._current_session_id = match["id"]
                     return ResolvedSessionContext(
                         session_id=match["id"],
                         project_name=match.get("project_name"),
@@ -4671,7 +4680,15 @@ class SessionIntelligenceEngine:
         self, session_id: str, project_name: str | None
     ) -> dict[str, Any]:
         """Build the 'no notebook for this session' error, naming candidates (issue #127)."""
-        message = "No notebook exists for this session; call session_create_notebook first"
+        find_hint = (
+            "Use session_query_notebooks(project_name=..., title=...) to find the "
+            "session_id of the notebook you want."
+        )
+        message = (
+            f"No notebook exists for session {session_id!r}; call session_create_notebook "
+            "first, or pass create_if_missing=true with a body (replace or append "
+            f"mode only; not insert_after_section). {find_hint}"
+        )
         # When project_name was supplied, name up to 5 candidate sessions that
         # DO have notebooks so the caller can retry with an explicit session_id.
         if project_name is not None and self.database is not None:
@@ -4683,10 +4700,122 @@ class SessionIntelligenceEngine:
                 message = (
                     f"No notebook exists for session {session_id!r}; sessions with "
                     f"notebooks for project {project_name!r}: {candidate_ids}. Pass "
-                    "one of these explicitly via session_id, or call "
-                    "session_create_notebook first."
+                    "one of these explicitly via session_id, call "
+                    "session_create_notebook first, or pass create_if_missing=true "
+                    "with a body (replace or append mode only; not "
+                    f"insert_after_section). {find_hint}"
                 )
         return {"status": "error", "session_id": session_id, "message": message}
+
+    @staticmethod
+    def _describe_notebook_rows(rows: list[dict[str, Any]]) -> list[str]:
+        """Render notebook rows as 'title (session_id, created_at)' strings."""
+        described = []
+        for row in rows:
+            raw = row.get("created_at")
+            created = raw.isoformat() if isinstance(raw, datetime) else raw
+            described.append(f"{row.get('title')!r} (session_id={row['session_id']}, {created})")
+        return described
+
+    async def _select_notebook_by_title(
+        self,
+        match_title: str,
+        session_id: str | None,
+        project_name: str | None,
+    ) -> tuple[str | None, dict[str, Any] | None]:
+        """Resolve a notebook by title substring; returns (session_id, error)."""
+        assert self.database is not None
+        rows = await self.database.query_session_summaries(
+            project_name=project_name, title=match_title, limit=6, session_id=session_id
+        )
+        scope = f"project {project_name!r}" if project_name else "any project"
+        if len(rows) == 1:
+            return rows[0]["session_id"], None
+        if len(rows) > 1:
+            return None, {
+                "status": "error",
+                "code": "ambiguous",
+                "message": (
+                    f"ambiguous: match_title={match_title!r} matches {len(rows)} or more "
+                    f"notebooks in {scope}: {self._describe_notebook_rows(rows[:5])}. "
+                    "Pass session_id (or a more specific match_title); nothing was written."
+                ),
+            }
+        if session_id is not None:
+            owner = await self.database.get_session_summary(session_id)
+            if owner is not None:
+                return None, {
+                    "status": "error",
+                    "code": "conflict",
+                    "session_id": session_id,
+                    "message": (
+                        f"match_title={match_title!r} does not match the notebook of "
+                        f"session_id={session_id!r} (title {owner.get('title')!r}); "
+                        "drop one selector. Nothing was written."
+                    ),
+                }
+        recent = await self.database.query_session_summaries(project_name=project_name, limit=5)
+        return None, {
+            "status": "error",
+            "code": "not_found",
+            "message": (
+                f"No notebook title matches {match_title!r} in {scope}. Recent notebooks: "
+                f"{self._describe_notebook_rows(recent) or 'none'}. Use "
+                "session_query_notebooks(project_name=..., title=...) to find the session_id."
+            ),
+        }
+
+    async def _resolve_notebook_update_target(
+        self,
+        session_id: str | None,
+        session_name: str | None,
+        project_name: str | None,
+        match_title: str | None,
+        allow_unbound: bool,
+    ) -> tuple[str | None, str, dict[str, Any] | None]:
+        """Pick the session whose notebook to update WITHOUT creating any session.
+
+        Returns (session_id, resolved_by, error); ``resolved_by`` is one of
+        session_id | session_name | match_title | project_name | unbound.
+        Never reads the process-wide current-session cache.
+        """
+        assert self.database is not None
+        resolved_by = "session_id" if session_id is not None else "session_name"
+        if session_id is None and session_name is not None:
+            resolved = await self._resolve_session_context(
+                session_name=session_name,
+                project_name=project_name,
+                create_if_missing=False,
+                set_current=False,
+            )
+            session_id = resolved.session_id
+        if match_title is not None:
+            sid, error = await self._select_notebook_by_title(match_title, session_id, project_name)
+            return sid, resolved_by if session_id is not None else "match_title", error
+        if session_id is not None:
+            resolved = await self._resolve_session_context(
+                session_id=session_id, create_if_missing=False, set_current=False
+            )
+            return resolved.session_id, resolved_by, None
+        if project_name is not None:
+            # project_name resolves to the newest session that OWNS a notebook,
+            # not merely the newest active session (issue #127 resolution half).
+            rows = await self.database.query_session_summaries(project_name=project_name, limit=1)
+            if rows:
+                return rows[0]["session_id"], "project_name", None
+            resolved = await self._resolve_session_context(
+                project_name=project_name, create_if_missing=False, set_current=False
+            )
+            return resolved.session_id, "project_name", None
+        if allow_unbound:
+            rows = await self.database.query_session_summaries(project_name=UNBOUND, limit=1)
+            if rows:
+                return rows[0]["session_id"], "unbound", None
+        raise SessionContextRequiredError(
+            "session_update_notebook requires at least one of: session_id, session_name, "
+            "project_name or match_title. (allow_unbound=True only targets the newest "
+            "existing '_unbound_' notebook; it never creates a session.)"
+        )
 
     async def session_update_notebook(
         self,
@@ -4698,9 +4827,17 @@ class SessionIntelligenceEngine:
         allow_unbound: bool = False,
         mode: str = "replace",
         section: str | None = None,
+        match_title: str | None = None,
+        create_if_missing: bool = False,
     ) -> dict[str, Any]:
         """
         Update the caller-authored body and/or title of an existing notebook.
+
+        Never creates a session. ``match_title`` selects the notebook by
+        case-insensitive title substring (scoped by project_name when given);
+        0 matches or >1 matches error without guessing. ``create_if_missing``
+        creates the notebook (replace/append only) when the resolved session
+        exists but has none.
 
         mode: "replace" (default) overwrites the body; "append" adds body
         after the existing one; "insert_after_section" adds body at the end of
@@ -4710,72 +4847,81 @@ class SessionIntelligenceEngine:
         Args:
             session_id: Explicit session ID whose notebook to update
             session_name: Named session whose notebook to update
-            project_name: Project whose most-recent active session's
-                notebook to update
+            project_name: Project whose NEWEST NOTEBOOK to update (the newest
+                session that owns a notebook, not necessarily its newest
+                active session); the result carries an implicit_notebook_pick
+                warning. Must not be blank.
             body: New caller-authored narrative, stored verbatim
             title: New title for the notebook
-            allow_unbound: If True, fall back to legacy unbound session
-                (deprecated)
+            allow_unbound: If True and no other selector is given, target the
+                newest existing '_unbound_' notebook (deprecated; never uses
+                the engine's ambient session and never creates one)
+            match_title: Case-insensitive title substring selecting the notebook
+            create_if_missing: Create the notebook (replace/append only, body
+                required) when the resolved session has none
 
-        Pass at least one of session_id, session_name, or project_name, or
-        set allow_unbound=True to opt into the legacy fallback.
+        Pass at least one of session_id, session_name, project_name or
+        match_title, or set allow_unbound=True to opt into the legacy fallback.
 
         Returns:
             Dict with status and message
         """
+        # Validate every parameter BEFORE touching any session (issue #274).
         mode_error = self._validate_notebook_update_mode(mode, section, body)
         if mode_error:
             return {"status": "error", "message": mode_error}
+        if body is None and title is None:
+            return {"status": "error", "message": "Nothing to update: pass body and/or title"}
+        if match_title is not None and not match_title.strip():
+            return {"status": "error", "message": "match_title must not be blank"}
+        # A blank scope would reach the SQL layer as "no filter" and could
+        # update an unrelated project's notebook.
+        for label, value in (("project_name", project_name), ("session_name", session_name)):
+            if value is not None and not value.strip():
+                return {"status": "error", "message": f"{label} must not be blank"}
+        if self.database is None:
+            return {"status": "error", "message": "No database configured"}
         try:
-            if session_id is None:
-                # This updates an EXISTING notebook, so project_name must
-                # resolve to the newest session that OWNS a notebook, not
-                # merely the newest active session -- _resolve_session_context
-                # below picks the latter and can point at a session with no
-                # notebook at all (issue #127 resolution half).
-                if project_name is not None and session_name is None and self.database is not None:
-                    rows = await self.database.query_session_summaries(
-                        project_name=project_name, limit=1
-                    )
-                    if rows:
-                        session_id = rows[0]["session_id"]
+            # Target resolution passes set_current=False: updating a notebook must
+            # never touch the process-wide _current_session_id (bug class #72/#74/#77).
+            session_id, resolved_by, error = await self._resolve_notebook_update_target(
+                session_id, session_name, project_name, match_title, allow_unbound
+            )
+            if error is not None or session_id is None:
+                return error or {"status": "error", "message": "No session found"}
 
-                if session_id is None:
-                    resolved = await self._resolve_session_context(
-                        session_id=None,
-                        session_name=session_name,
-                        project_name=project_name,
-                        allow_unbound=allow_unbound,
-                    )
-                    session_id = resolved.session_id
-
-            if self.database is None:
-                return {"status": "error", "message": "No database configured"}
-
-            if body is None and title is None:
-                return {
-                    "status": "error",
-                    "message": "Nothing to update: pass body and/or title",
-                }
+            existing = await self.database.get_session_summary(session_id)
+            created = False
+            if existing is None:
+                if not (create_if_missing and mode != "insert_after_section" and body is not None):
+                    return await self._notebook_missing_error(session_id, project_name)
+                created_result = await self.session_create_notebook_async(
+                    session_id=session_id, title=title, body=body, save_to_file=False
+                )
+                if created_result.status != "success":
+                    return {
+                        "status": "error",
+                        "session_id": session_id,
+                        "message": created_result.message or "Failed to create notebook",
+                    }
+                created = True
+                existing = await self.database.get_session_summary(session_id) or {}
 
             new_body = body
             inserted_after: str | None = None
-            if mode != "replace":
-                existing = await self.database.get_session_summary(session_id)
-                if existing is None:
-                    return await self._notebook_missing_error(session_id, project_name)
+            if mode != "replace" and not created:
                 new_body, inserted_after, compose_error = self._compose_notebook_body(
                     existing.get("authored_body") or "", mode, body or "", section
                 )
                 if compose_error:
                     return {"status": "error", "session_id": session_id, "message": compose_error}
 
-            updated = await self.database.update_session_summary_body(
-                session_id, authored_body=new_body, title=title
-            )
-
-            if not updated:
-                return await self._notebook_missing_error(session_id, project_name)
+            if not created:
+                updated = await self.database.update_session_summary_body(
+                    session_id, authored_body=new_body, title=title
+                )
+                if not updated:
+                    return await self._notebook_missing_error(session_id, project_name)
 
             updated_fields = [
                 name for name, value in (("body", body), ("title", title)) if value is not None
@@ -4784,18 +4930,41 @@ class SessionIntelligenceEngine:
             result: dict[str, Any] = {
                 "status": "success",
                 "session_id": session_id,
+                "title": title if title is not None else existing.get("title"),
                 "mode": mode,
                 "updated_fields": updated_fields,
-                "message": "Notebook updated successfully",
+                "message": "Notebook created" if created else "Notebook updated successfully",
             }
+            if created:
+                result["created"] = True
             if inserted_after is not None:
                 result["inserted_after"] = inserted_after
+            result["resolved_by"] = resolved_by
+            if resolved_by == "project_name":
+                # Implicit newest-notebook pick: say which one, so a wrong guess is visible.
+                result["warnings"] = [
+                    {
+                        "code": "implicit_notebook_pick",
+                        "message": (
+                            f"project_name alone picked the newest notebook "
+                            f"{result['title']!r} (session_id={session_id!r}). Pass "
+                            "match_title or session_id to target a notebook explicitly."
+                        ),
+                    }
+                ]
             return result
         except SessionContextRequiredError:
             raise
         except Exception as e:
             debug_logger.error(f"Error updating notebook: {e}")
-            return {"status": "error", "message": f"Failed to update notebook: {str(e)}"}
+            return {
+                "status": "error",
+                "message": (
+                    f"Failed to update notebook: {e}. Use "
+                    "session_query_notebooks(project_name=..., title=...) to find the session_id, "
+                    "or session_create_notebook to create a notebook."
+                ),
+            }
 
     async def session_recall(
         self,

@@ -169,7 +169,12 @@ class LeanMCPInterface:
 
         registry["session_track_execution"] = {
             "implementation": self._wrap_async_tool(self.session_engine.session_track_execution),
-            "description": "Track agent execution with pattern detection",
+            "description": (
+                "Track agent execution with pattern detection. Pass session_id (the "
+                "'Session id:' line from the SessionStart context); a project_name-only "
+                "call errors when several sessions of that project are active, and a "
+                "project_name that differs from session_id's bound project errors."
+            ),
             "schema": {
                 "type": "object",
                 "properties": {
@@ -363,7 +368,8 @@ class LeanMCPInterface:
             ),
             "description": (
                 "Track file create/edit/delete operations for session notebook "
-                "(requires a session/project scope)"
+                "(requires a session/project scope). Pass session_id; a project_name-only "
+                "call errors when several sessions of that project are active."
             ),
             "schema": {
                 "type": "object",
@@ -1036,7 +1042,9 @@ class LeanMCPInterface:
                 "one of body or title (title sets the NEW title). create_if_missing=true "
                 "creates the notebook when the session has none. The result reports the "
                 "title/session_id updated and resolved_by (warns when project_name "
-                "alone picked it)."
+                "alone picked it). Prefer session_id: with project_name alone and no "
+                "notebook yet, several active sessions of the project make it error; a "
+                "project_name that differs from session_id's bound project also errors."
             ),
             "schema": {
                 "type": "object",

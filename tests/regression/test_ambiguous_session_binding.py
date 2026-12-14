@@ -99,13 +99,63 @@ class TestAmbiguousSessionBinding:
             )
 
     async def test_nothing_written_on_ambiguity(self, engine):
-        await _new_session(engine, "one")
-        await _new_session(engine, "two")
+        sid_a = await _new_session(engine, "one")
+        sid_b = await _new_session(engine, "two")
 
         with pytest.raises(SessionBindingError):
             await engine.session_log_decision("pick one", project_name=PROJECT)
 
-        assert await engine.database.query_decisions_by_session("anything") == []
+        assert await engine.database.query_decisions_by_session(sid_a) == []
+        assert await engine.database.query_decisions_by_session(sid_b) == []
+
+    async def test_error_shows_started_timestamps(self, engine):
+        await _new_session(engine, "one")
+        await _new_session(engine, "two")
+
+        with pytest.raises(SessionBindingError) as exc:
+            await engine.session_log_decision("pick one", project_name=PROJECT)
+
+        assert "started_at=None" not in str(exc.value)
+
+    async def test_track_execution_explicit_id_with_other_project_errors(self, engine):
+        sid = await _new_session(engine, "one")
+
+        with pytest.raises(SessionBindingError, match="project_name"):
+            await engine.session_track_execution(
+                session_id=sid,
+                agent_name="a",
+                step_data={"phase": "x"},
+                project_name="other-project",
+            )
+
+    async def test_notebook_update_explicit_id_with_other_project_errors(self, engine):
+        sid = await _new_session(engine, "one")
+
+        with pytest.raises(SessionBindingError, match="project_name"):
+            await engine.session_update_notebook(
+                session_id=sid, project_name="other-project", body="x"
+            )
+
+    async def test_rejected_mismatch_leaves_no_current_session_or_heal(self, engine, tmp_path):
+        sid = await _new_session(engine, "one")
+        before = await engine.database.get_session(sid)
+        engine._current_session_id = None
+
+        with pytest.raises(SessionBindingError):
+            await engine.session_log_decision(
+                "d", session_id=sid, project_name="other", project_path=str(tmp_path)
+            )
+
+        assert engine._current_session_id is None
+        after = await engine.database.get_session(sid)
+        assert after["project_path"] == before["project_path"]
+
+    async def test_several_pathless_sessions_error_when_caller_has_path(self, engine, tmp_path):
+        await _new_session(engine, "one")
+        await _new_session(engine, "two")
+
+        with pytest.raises(SessionBindingError, match="pathless"):
+            await engine.session_log_decision("d", project_name=PROJECT, project_path=str(tmp_path))
 
     async def test_readers_with_project_scope_do_not_error(self, engine):
         await _new_session(engine, "one")
@@ -144,6 +194,9 @@ class TestAmbiguousSessionBinding:
         )
 
         assert decision.session_id == sid
+        assert learning.learning is not None
+        assert learning.learning.source_session_id == sid
+        assert await engine.database.count_recent_sessions_by_project(PROJECT) == 1
         assert "ambiguous_session_binding" not in _kinds(decision.warnings)
         assert "ambiguous_session_binding" not in _kinds(learning.warnings)
 

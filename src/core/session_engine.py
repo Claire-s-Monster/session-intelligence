@@ -533,7 +533,8 @@ class SessionIntelligenceEngine:
         if len(candidates) > 1:
             lines = [
                 f"  session_id={c['id']} session_name={c.get('session_name')!r} "
-                f"project_path={c.get('project_path')!r} started_at={c.get('started_at')}"
+                f"project_path={c.get('project_path')!r} "
+                f"started_at={c.get('started_at') or c.get('started')}"
                 for c in candidates[:5]
             ]
             raise SessionBindingError(
@@ -617,6 +618,23 @@ class SessionIntelligenceEngine:
         as ``project_name_mismatch`` (decisions inherit the row's project).
         """
         warnings: list[dict[str, Any]] = []
+        # #282: a bound row is never silently re-filed under another project.
+        # Reject BEFORE any healing or caching so a rejected call changes
+        # nothing. Only a row whose name the heal below replaces (unbound/
+        # "unknown", or server-cwd-stamped with a usable caller path) may
+        # take the caller's name.
+        if (
+            caller_name
+            and row_name
+            and caller_name != row_name
+            and row_name not in (UNBOUND, "unknown")
+            and not (safe_path and is_server_cwd_stamped(row_path, row_metadata))
+        ):
+            raise SessionBindingError(
+                f"session {session_id} is bound to project_name={row_name!r}; caller "
+                f"passed project_name={caller_name!r}. Nothing was written. Omit "
+                "project_name when passing session_id, or pass the matching one."
+            )
         if safe_path:
             if is_healable_path(row_path, row_metadata):
                 cwd_stamped = is_server_cwd_stamped(row_path, row_metadata)
@@ -634,17 +652,6 @@ class SessionIntelligenceEngine:
                     }
                 )
         if caller_name and row_name and caller_name != row_name:
-            # #282: a real, bound row is never silently re-filed under another
-            # project. Unbound/"unknown" rows and healable (sentinel or
-            # server-cwd-stamped) rows legitimately take the caller's name.
-            if row_name not in (UNBOUND, "unknown") and not is_healable_path(
-                row_path, row_metadata
-            ):
-                raise SessionBindingError(
-                    f"session {session_id} is bound to project_name={row_name!r}; caller "
-                    f"passed project_name={caller_name!r}. Nothing was written. Omit "
-                    "project_name when passing session_id, or pass the matching one."
-                )
             warnings.append(
                 {
                     "kind": "project_name_mismatch",
@@ -745,9 +752,6 @@ class SessionIntelligenceEngine:
             existing = await self.database.get_session(session_id)
             if existing is None:
                 raise ValueError(f"session_id={session_id!r} not found in database")
-            # Cache for back-compat
-            if set_current:
-                self._current_session_id = session_id
             row_name, row_path, warnings = await self._reconcile_caller_path(
                 session_id,
                 safe_project_path,
@@ -756,6 +760,10 @@ class SessionIntelligenceEngine:
                 existing.get("metadata"),
                 project_name,
             )
+            # Cache for back-compat; only after reconcile so a rejected
+            # (mismatched) call leaves no ambient current session.
+            if set_current:
+                self._current_session_id = session_id
             return ResolvedSessionContext(
                 session_id=session_id,
                 project_name=row_name,
@@ -830,9 +838,26 @@ class SessionIntelligenceEngine:
                 if match is None and safe_project_path:
                     # #98: separate worktrees get separate sessions, but adopt a
                     # legacy pathless session rather than minting a duplicate.
-                    # Not uniqueness-checked: other worktrees' real-path sessions
-                    # are candidates here but are never adopted (path check below).
+                    # Other worktrees' real-path sessions are never adopted (path
+                    # check below), so only PATHLESS candidates count toward
+                    # uniqueness: several of them is ambiguous for a writer (#282).
                     legacy = await self._find_project_session(project_name, {}, None)
+                    if require_unique_for:
+                        pathless = [
+                            c
+                            for c in await self.database.find_active_sessions_by_project(
+                                project_name
+                            )
+                            if usable_project_path(c.get("project_path")) is None
+                        ]
+                        if len(pathless) > 1:
+                            raise SessionBindingError(
+                                f"{require_unique_for}: {len(pathless)} active pathless "
+                                f"sessions match project_name={project_name!r}; refusing to "
+                                "guess which one to adopt. Pass session_id (the 'Session "
+                                "id:' line from the SessionStart context)."
+                            )
+                        legacy = pathless[0] if pathless else None
                     legacy_path = legacy.get("project_path") if legacy else None
                     if legacy is not None and usable_project_path(legacy_path) is None:
                         match = legacy
@@ -1934,6 +1959,18 @@ class SessionIntelligenceEngine:
             )
             session_id = resolved.session_id
             debug_logger.info(f"Resolved session_id: {session_id}")
+        elif project_name and self.database:
+            # #282: an explicit session_id skips the resolver, so validate the
+            # caller's project_name against the bound row here. A missing row
+            # stays on the existing hydrate/auto-create path below.
+            row = await self.database.get_session(session_id)
+            bound = row.get("project_name") if row else None
+            if bound and bound not in (UNBOUND, "unknown") and bound != project_name:
+                raise SessionBindingError(
+                    f"session {session_id} is bound to project_name={bound!r}; caller "
+                    f"passed project_name={project_name!r}. Nothing was written. Omit "
+                    "project_name when passing session_id, or pass the matching one."
+                )
 
         if not session_id:
             debug_logger.error("ERROR: No session_id available after auto-detection")
@@ -4833,7 +4870,10 @@ class SessionIntelligenceEngine:
             return sid, resolved_by if session_id is not None else "match_title", error
         if session_id is not None:
             resolved = await self._resolve_session_context(
-                session_id=session_id, create_if_missing=False, set_current=False
+                session_id=session_id,
+                project_name=project_name,
+                create_if_missing=False,
+                set_current=False,
             )
             return resolved.session_id, resolved_by, None
         if project_name is not None:

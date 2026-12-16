@@ -861,14 +861,26 @@ class LeanMCPInterface:
                 "project decisions (search_type='decisions', cross-project), "
                 "project learnings (search_type='learnings', cross-project). "
                 "**USE AS STEP 1** in the anti-dupe protocol before logging any "
-                "new session decision or learning. Supports FTS5 syntax: AND, OR, NOT, phrases."
+                "new session decision or learning. Query syntax (same on both backends): "
+                'words are ANDed, OR between terms (any case), -word or -"phrase" excludes, '
+                '"quoted phrase" matches exactly; case-insensitive. PostgreSQL stems words '
+                "(english); SQLite decisions/learnings and negative-only queries match "
+                "substrings. tag/file act like fulltext on both backends. "
+                "Optional project_name filters to one project."
             ),
             "schema": {
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "Search query (supports FTS5 syntax: AND, OR, NOT, phrases)",
+                        "description": (
+                            'Words ANDed; OR (any case); -word / -"phrase" excludes; '
+                            '"quoted phrase". Not raw FTS5 syntax.'
+                        ),
+                    },
+                    "project_name": {
+                        "type": "string",
+                        "description": "Only return results from this exact project name",
                     },
                     "search_type": {
                         "type": "string",

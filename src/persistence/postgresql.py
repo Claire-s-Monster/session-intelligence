@@ -3435,16 +3435,22 @@ class PostgreSQLBackend(BaseDatabaseBackend):
         return [(row["id"], row["learning_content"] or "") for row in rows]
 
     async def search_sessions(
-        self, query: str, search_type: str = "fulltext", limit: int = 20
+        self,
+        query: str,
+        search_type: str = "fulltext",
+        limit: int = 20,
+        project_name: str | None = None,
     ) -> list[dict[str, Any]]:
         """
         Search session summaries using PostgreSQL full-text search.
 
         Args:
-            query: Search query string
+            query: websearch syntax (words ANDed, OR, -negation,
+                "quoted phrase")
             search_type: Type of search - "fulltext", "tag", "file", "learnings",
                 or "decisions"
             limit: Maximum results to return
+            project_name: Optional exact project filter
 
         Returns:
             List of dicts with session_id, title, snippet, relevance, project_name,
@@ -3464,7 +3470,7 @@ class PostgreSQLBackend(BaseDatabaseBackend):
                         ts_headline(
                             'english',
                             coalesce(d.description, ''),
-                            plainto_tsquery('english', $1),
+                            websearch_to_tsquery('english', $1),
                             'MaxWords=50, MinWords=25, MaxFragments=1'
                         ) as snippet,
                         ts_rank(
@@ -3474,7 +3480,7 @@ class PostgreSQLBackend(BaseDatabaseBackend):
                                 coalesce(d.description, '') || ' ' ||
                                 coalesce(d.rationale, '')
                             ),
-                            plainto_tsquery('english', $1)
+                            websearch_to_tsquery('english', $1)
                         ) as relevance,
                         COALESCE(d.project_name, s.project_name) AS project_name,
                         COALESCE(d.project_path, s.project_path) AS project_path,
@@ -3489,16 +3495,19 @@ class PostgreSQLBackend(BaseDatabaseBackend):
                             coalesce(d.description, '') || ' ' ||
                             coalesce(d.rationale, '')
                           )
-                          @@ plainto_tsquery('english', $1)
+                          @@ websearch_to_tsquery('english', $1)
                       AND d.id NOT IN (
                           SELECT supersedes FROM decisions WHERE supersedes IS NOT NULL
                       )
                       AND d.retired_at IS NULL
+                      AND ($3::text IS NULL
+                           OR COALESCE(d.project_name, s.project_name) = $3)
                     ORDER BY relevance DESC
                     LIMIT $2
                     """,
                     query,
                     limit,
+                    project_name,
                 )
             elif search_type == "learnings":
                 # Search project_learnings table using PostgreSQL FTS
@@ -3511,7 +3520,7 @@ class PostgreSQLBackend(BaseDatabaseBackend):
                         ts_headline(
                             'english',
                             coalesce(learning_content, ''),
-                            plainto_tsquery('english', $1),
+                            websearch_to_tsquery('english', $1),
                             'MaxWords=50, MinWords=25, MaxFragments=1'
                         ) as snippet,
                         ts_rank(
@@ -3521,7 +3530,7 @@ class PostgreSQLBackend(BaseDatabaseBackend):
                                 coalesce(trigger_context, '') || ' ' ||
                                 coalesce(learning_content, '')
                             ),
-                            plainto_tsquery('english', $1)
+                            websearch_to_tsquery('english', $1)
                         ) as relevance,
                         project_name,
                         project_path,
@@ -3535,20 +3544,22 @@ class PostgreSQLBackend(BaseDatabaseBackend):
                             coalesce(trigger_context, '') || ' ' ||
                             coalesce(learning_content, '')
                           )
-                          @@ plainto_tsquery('english', $1)
+                          @@ websearch_to_tsquery('english', $1)
                       AND id NOT IN (
                           SELECT supersedes FROM project_learnings
                           WHERE supersedes IS NOT NULL
                       )
                       AND retired_at IS NULL
+                      AND ($3::text IS NULL OR project_name = $3)
                     ORDER BY relevance DESC
                     LIMIT $2
                     """,
                     query,
                     limit,
+                    project_name,
                 )
             else:
-                # PostgreSQL full-text search using to_tsvector and plainto_tsquery
+                # PostgreSQL full-text search using to_tsvector and websearch_to_tsquery
                 # Search in both title and summary_markdown fields
                 # JOIN with sessions table to avoid N+1 query pattern
                 rows = await conn.fetch(
@@ -3567,12 +3578,12 @@ class PostgreSQLBackend(BaseDatabaseBackend):
                                 'english',
                                 coalesce(ss.title, '') || ' ' || coalesce(ss.summary_markdown, '')
                             ),
-                            plainto_tsquery('english', $1)
+                            websearch_to_tsquery('english', $1)
                         ) as relevance,
                         ts_headline(
                             'english',
                             coalesce(ss.summary_markdown, ''),
-                            plainto_tsquery('english', $1),
+                            websearch_to_tsquery('english', $1),
                             'MaxWords=50, MinWords=25, MaxFragments=1'
                         ) as snippet
                     FROM session_summaries ss
@@ -3581,12 +3592,15 @@ class PostgreSQLBackend(BaseDatabaseBackend):
                             'english',
                             coalesce(ss.title, '') || ' ' || coalesce(ss.summary_markdown, '')
                           )
-                          @@ plainto_tsquery('english', $1)
+                          @@ websearch_to_tsquery('english', $1)
+                      AND ($3::text IS NULL
+                           OR COALESCE(ss.project_name, s.project_name) = $3)
                     ORDER BY relevance DESC
                     LIMIT $2
                     """,
                     query,
                     limit,
+                    project_name,
                 )
 
         return [dict(row) for row in rows]

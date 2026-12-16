@@ -28,6 +28,7 @@ from models.session_models import (
     TERMINAL_EXECUTION_STATUSES,
     display_agent_key,
 )
+from utils.search_query import parse_search_query, to_fts5_query, to_sqlite_like_clause
 
 from . import transfer
 from .base import (
@@ -355,13 +356,12 @@ class SQLiteBackend(BaseDatabaseBackend):
     # FTS5 schema must be created separately (cannot use IF NOT EXISTS with virtual tables)
     FTS_SCHEMA = """
     CREATE VIRTUAL TABLE IF NOT EXISTS session_search USING fts5(
-        session_id,
+        session_id UNINDEXED,
         title,
         summary,
         decisions,
         notes,
         tags,
-        content='',
         tokenize='porter unicode61'
     );
     """
@@ -385,6 +385,8 @@ class SQLiteBackend(BaseDatabaseBackend):
                 self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
         self._connection: aiosqlite.Connection | None = None
+        # Serializes the read-then-replace of a session's FTS row (#285 review).
+        self._reindex_lock = asyncio.Lock()
         # File databases: board transactions run on a connection of their own,
         # so a commit() by another coroutine on the shared connection can never
         # commit a half-applied board transaction. SQLite's own write lock
@@ -448,13 +450,8 @@ class SQLiteBackend(BaseDatabaseBackend):
         await self._connection.executescript(self.SCHEMA)
         await self._connection.commit()
 
-        # Create FTS5 virtual table (handle gracefully if already exists)
-        try:
-            await self._connection.executescript(self.FTS_SCHEMA)
-            await self._connection.commit()
-        except Exception as e:
-            # FTS5 table likely already exists
-            logger.debug(f"FTS5 table creation: {e}")
+        # Create/upgrade the FTS5 index; best-effort, never fails initialization.
+        await self._ensure_search_index()
 
         # Track schema version
         await self._connection.execute(
@@ -748,6 +745,9 @@ class SQLiteBackend(BaseDatabaseBackend):
             except BaseException:
                 await conn.rollback()
                 raise
+
+        for session_id in {d["session_id"] for d in decisions}:
+            await self._reindex_quietly(session_id)
 
     async def _save_session_on(
         self, conn: aiosqlite.Connection, session_data: dict[str, Any]
@@ -1079,8 +1079,13 @@ class SQLiteBackend(BaseDatabaseBackend):
         await conn.execute("DELETE FROM agent_executions WHERE session_id = ?", (session_id,))
 
         cursor = await conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+        deleted = cursor.rowcount > 0
+        try:  # a reused session id must not inherit the old FTS row
+            await conn.execute("DELETE FROM session_search WHERE session_id = ?", (session_id,))
+        except aiosqlite.OperationalError:
+            pass  # index table absent (setup skipped)
         await conn.commit()
-        return cursor.rowcount > 0
+        return deleted
 
     async def find_session_by_name(
         self, session_name: str, project_name: str | None = None
@@ -1252,6 +1257,7 @@ class SQLiteBackend(BaseDatabaseBackend):
 
         await self._save_decision_on(conn, decision_data)
         await conn.commit()
+        await self._reindex_quietly(decision_data["session_id"])
 
     async def _save_decision_on(
         self, conn: aiosqlite.Connection, decision_data: dict[str, Any]
@@ -1474,6 +1480,7 @@ class SQLiteBackend(BaseDatabaseBackend):
                 ),
             )
         await conn.commit()
+        await self._reindex_quietly(note_data["session_id"])
 
     async def query_notes_by_date(self, date: str, limit: int = 100) -> list[dict[str, Any]]:
         """Query notes by date across sessions."""
@@ -1583,6 +1590,7 @@ class SQLiteBackend(BaseDatabaseBackend):
             ),
         )
         await conn.commit()
+        await self._reindex_quietly(summary_data["session_id"])
 
     async def update_session_summary_body(
         self, session_id: str, authored_body: str | None = None, title: str | None = None
@@ -1614,7 +1622,10 @@ class SQLiteBackend(BaseDatabaseBackend):
             tuple(params),
         )
         await conn.commit()
-        return cursor.rowcount > 0
+        updated = cursor.rowcount > 0
+        if updated:
+            await self._reindex_quietly(session_id)
+        return updated
 
     async def get_session_summary(self, session_id: str) -> dict[str, Any] | None:
         """Retrieve a session summary by session ID."""
@@ -2328,39 +2339,130 @@ class SQLiteBackend(BaseDatabaseBackend):
 
     # Full-text search operations
 
+    async def _ensure_search_index(self) -> None:
+        """Create/upgrade session_search and index unindexed sessions, best-effort.
+
+        Several connections may initialize the same database at once, so a
+        concurrent schema change can surface as "vtable constructor failed" or
+        "database schema has changed". Retry briefly; if it still fails, log a
+        warning -- the index is resumable on the next startup and must never
+        fail initialization.
+        """
+        attempts = 10
+        for attempt in range(attempts):
+            try:
+                await self._migrate_contentless_search_index()
+                await self._index_unindexed_sessions()
+                return
+            except Exception as e:
+                if attempt == attempts - 1:
+                    logger.warning(f"search index setup skipped: {e}")
+                    return
+                await asyncio.sleep(0.02 * (attempt + 1))
+
+    async def _migrate_contentless_search_index(self) -> None:
+        """Create session_search, or rebuild it from the old contentless definition (#285).
+
+        A contentless FTS5 table returns NULL for every column, so session_id
+        could never be joined back to sessions. The check and the DROP+CREATE
+        run in one BEGIN IMMEDIATE transaction that re-reads sqlite_master
+        after taking the write lock, so exactly one connection rebuilds and
+        the rest see the new definition and skip. Reindexing happens afterwards
+        (resumable via _index_unindexed_sessions).
+        """
+        conn = self._ensure_connected()
+        await conn.commit()  # BEGIN fails inside an open transaction
+        await conn.execute("BEGIN IMMEDIATE")  # waits up to busy_timeout
+        try:
+            cursor = await conn.execute(
+                "SELECT sql FROM sqlite_master WHERE name = 'session_search'"
+            )
+            row = await cursor.fetchone()
+            definition = (row[0] or "").replace(" ", "").replace('"', "'") if row else ""
+            if row is not None and "content=''" in definition:
+                await conn.execute("DROP TABLE session_search")
+                row = None
+            if row is None:
+                await conn.execute(self.FTS_SCHEMA)
+            await conn.commit()
+        except BaseException:
+            await conn.rollback()
+            raise
+
+    async def _index_unindexed_sessions(self) -> None:
+        """Index every session with content but no session_search row.
+
+        Runs on every startup, so a rebuild that died partway resumes here.
+        """
+        conn = self._ensure_connected()
+        cursor = await conn.execute(
+            """
+            SELECT s.id FROM sessions s
+            WHERE s.id NOT IN (SELECT session_id FROM session_search)
+              AND (EXISTS (SELECT 1 FROM session_summaries WHERE session_id = s.id)
+                   OR EXISTS (SELECT 1 FROM decisions WHERE session_id = s.id)
+                   OR EXISTS (SELECT 1 FROM notes WHERE session_id = s.id))
+            """
+        )
+        for (session_id,) in await cursor.fetchall():
+            await self._reindex_quietly(session_id)
+
+    async def _reindex_quietly(self, session_id: str) -> None:
+        """Refresh the FTS row for a session; indexing must never fail a save."""
+        try:
+            await self._update_search_index(session_id)
+        except Exception as e:
+            logger.warning(f"search index update failed for {session_id}: {e}")
+
     async def _update_search_index(self, session_id: str) -> None:
-        """Update FTS index for a session."""
+        """Update FTS index for a session (serialized so snapshots cannot interleave)."""
+        async with self._reindex_lock:
+            await self._update_search_index_locked(session_id)
+
+    async def _update_search_index_locked(self, session_id: str) -> None:
         conn = self._ensure_connected()
 
         # Gather all searchable content for this session
         await self.get_session(session_id)
         summary = await self.get_session_summary(session_id)
-        decisions = await self.query_decisions_by_session(session_id)
+        # Live decisions only, matching the dedicated decisions search.
+        decisions = await self.query_decisions_by_session(
+            session_id, limit=1_000_000, exclude_superseded=True
+        )
 
-        # Build searchable content
-        title = summary.get("title", "") if summary else ""
-        summary_text = summary.get("summary_markdown", "") if summary else ""
+        # Build searchable content (any column may be NULL)
+        s = summary or {}
+        title = s.get("title") or ""
+        summary_text = " ".join(
+            part for part in (s.get("summary_markdown"), s.get("authored_body")) if part
+        )
         decisions_text = " ".join(
-            [d.get("description", "") + " " + (d.get("rationale") or "") for d in decisions]
+            (d.get("description") or "") + " " + (d.get("rationale") or "") for d in decisions
         )
 
         # Get notes for this session
         cursor = await conn.execute("SELECT content FROM notes WHERE session_id = ?", (session_id,))
         notes_rows = await cursor.fetchall()
-        notes_text = " ".join([row[0] for row in notes_rows])
+        notes_text = " ".join(row[0] or "" for row in notes_rows)
 
-        tags_text = " ".join(summary.get("tags", [])) if summary else ""
+        # JSON array text: decodable by session_search and still tokenized by FTS5.
+        tags_text = json.dumps([str(t) for t in (s.get("tags") or [])])
 
-        # Delete existing entry and insert new one
-        await conn.execute("DELETE FROM session_search WHERE session_id = ?", (session_id,))
-        await conn.execute(
-            """
-            INSERT INTO session_search (session_id, title, summary, decisions, notes, tags)
-            VALUES (?, ?, ?, ?, ?, ?)
-        """,
-            (session_id, title, summary_text, decisions_text, notes_text, tags_text),
-        )
-        await conn.commit()
+        # Delete existing entry and insert new one; a failed insert must not
+        # leave the DELETE pending on the shared connection.
+        try:
+            await conn.execute("DELETE FROM session_search WHERE session_id = ?", (session_id,))
+            await conn.execute(
+                """
+                INSERT INTO session_search (session_id, title, summary, decisions, notes, tags)
+                VALUES (?, ?, ?, ?, ?, ?)
+            """,
+                (session_id, title, summary_text, decisions_text, notes_text, tags_text),
+            )
+            await conn.commit()
+        except BaseException:
+            await conn.rollback()
+            raise
 
     async def recent_decision_texts(self, project_name: str, limit: int) -> list[tuple[str, str]]:
         """(id, description) of recent live decisions for a project (issue #89)."""
@@ -2408,17 +2510,36 @@ class SQLiteBackend(BaseDatabaseBackend):
         return [(row["id"], row["learning_content"] or "") for row in rows]
 
     async def search_sessions(
-        self, query: str, search_type: str = "fulltext", limit: int = 20
+        self,
+        query: str,
+        search_type: str = "fulltext",
+        limit: int = 20,
+        project_name: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Full-text search across sessions or learnings."""
+        """Search sessions/decisions/learnings using the shared query syntax.
+
+        See src/utils/search_query.py. An empty/unusable query returns [].
+        """
         conn = self._ensure_connected()
+
+        groups = parse_search_query(query)
+        if not groups:
+            return []
+        project_sql = ""
+        project_params: tuple[str, ...] = ()
+        if project_name is not None:
+            project_params = (project_name,)
 
         if search_type == "decisions":
             # Search decisions table cross-project using LIKE pattern matching.
             # JOIN with sessions to surface project_name/project_path.
-            pattern = f"%{query}%"
+            like_sql, like_params = to_sqlite_like_clause(
+                groups, ["d.description", "d.rationale", "d.category"]
+            )
+            if project_name is not None:
+                project_sql = "AND COALESCE(d.project_name, s.project_name) = ?"
             cursor = await conn.execute(
-                """
+                f"""
                 SELECT
                     d.id as session_id,
                     d.category as title,
@@ -2431,24 +2552,29 @@ class SQLiteBackend(BaseDatabaseBackend):
                     '[]' as tags
                 FROM decisions d
                 JOIN sessions s ON d.session_id = s.id
-                WHERE (d.description LIKE ? OR d.rationale LIKE ? OR d.category LIKE ?)
+                WHERE {like_sql}
                   AND d.id NOT IN (
                       SELECT supersedes FROM decisions WHERE supersedes IS NOT NULL
                   )
                   AND d.retired_at IS NULL
+                  {project_sql}
                 ORDER BY d.timestamp DESC
                 LIMIT ?
-                """,
-                (pattern, pattern, pattern, limit),
+                """,  # noqa: S608 - fragments built from constant columns; values bound
+                (*like_params, *project_params, limit),
             )
             rows = await cursor.fetchall()
             return [dict(row) for row in rows]
 
         if search_type == "learnings":
             # Search project_learnings table using LIKE pattern matching
-            pattern = f"%{query}%"
+            like_sql, like_params = to_sqlite_like_clause(
+                groups, ["learning_content", "trigger_context", "category"]
+            )
+            if project_name is not None:
+                project_sql = "AND project_name = ?"
             cursor = await conn.execute(
-                """
+                f"""
                 SELECT
                     id as session_id,
                     id as learning_id,
@@ -2461,24 +2587,60 @@ class SQLiteBackend(BaseDatabaseBackend):
                     summary,
                     '[]' as tags
                 FROM project_learnings
-                WHERE (learning_content LIKE ? OR trigger_context LIKE ? OR category LIKE ?)
+                WHERE {like_sql}
                   AND id NOT IN (
                       SELECT supersedes FROM project_learnings
                       WHERE supersedes IS NOT NULL
                   )
                   AND retired_at IS NULL
+                  {project_sql}
                 ORDER BY created_at DESC
                 LIMIT ?
-                """,
-                (pattern, pattern, pattern, limit),
+                """,  # noqa: S608 - fragments built from constant columns; values bound
+                (*like_params, *project_params, limit),
             )
             rows = await cursor.fetchall()
             return [dict(row) for row in rows]
 
-        # Use FTS5 MATCH syntax for full-text search
+        # FTS5 MATCH built from parsed terms (never raw user text).
         # JOIN with sessions table to avoid N+1 query pattern
+        if project_name is not None:
+            project_sql = "AND COALESCE(sm.project_name, s.project_name) = ?"
+        if any(all(t.negated for t in g) for g in groups):
+            # FTS5 NOT is binary and has no match-all term, so a negative-only
+            # group (e.g. "-foo", "a OR -b") is evaluated with the LIKE renderer
+            # over the indexed columns instead (substring match, no ranking).
+            like_sql, like_params = to_sqlite_like_clause(
+                groups, ["ss.title", "ss.summary", "ss.decisions", "ss.notes", "ss.tags"]
+            )
+            cursor = await conn.execute(
+                f"""
+                SELECT
+                    ss.session_id,
+                    ss.title,
+                    ss.summary,
+                    ss.tags,
+                    COALESCE(sm.project_name, s.project_name) AS project_name,
+                    COALESCE(sm.project_path, s.project_path) AS project_path,
+                    s.started_at,
+                    NULL as relevance,
+                    substr(ss.summary, 1, 300) as snippet
+                FROM session_search ss
+                JOIN sessions s ON ss.session_id = s.id
+                LEFT JOIN session_summaries sm ON sm.session_id = ss.session_id
+                WHERE {like_sql}
+                {project_sql}
+                ORDER BY s.started_at DESC
+                LIMIT ?
+                """,  # noqa: S608 - fragments built from constant columns; values bound
+                (*like_params, *project_params, limit),
+            )
+            return [dict(row) for row in await cursor.fetchall()]
+        match_query = to_fts5_query(groups)
+        if match_query is None:
+            return []
         cursor = await conn.execute(
-            """
+            f"""
             SELECT
                 ss.session_id,
                 ss.title,
@@ -2488,15 +2650,16 @@ class SQLiteBackend(BaseDatabaseBackend):
                 COALESCE(sm.project_path, s.project_path) AS project_path,
                 s.started_at,
                 bm25(session_search) as relevance,
-                snippet(session_search, 2, '<mark>', '</mark>', '...', 32) as snippet
+                snippet(session_search, -1,'<mark>', '</mark>', '...', 32) as snippet
             FROM session_search ss
             JOIN sessions s ON ss.session_id = s.id
             LEFT JOIN session_summaries sm ON sm.session_id = ss.session_id
             WHERE session_search MATCH ?
+            {project_sql}
             ORDER BY relevance
             LIMIT ?
-        """,
-            (query, limit),
+        """,  # noqa: S608 - fragment is a constant; values bound
+            (match_query, *project_params, limit),
         )
         rows = await cursor.fetchall()
 
@@ -2752,9 +2915,18 @@ class SQLiteBackend(BaseDatabaseBackend):
 
     async def update_decision(self, decision_id: str, **fields: Any) -> bool:
         """Edit content fields of a decision in place. Returns False if not found."""
-        return await self._update_fields(
+        updated = await self._update_fields(
             "decisions", decision_id, fields, UPDATABLE_DECISION_FIELDS
         )
+        if updated:
+            conn = self._ensure_connected()
+            cursor = await conn.execute(
+                "SELECT session_id FROM decisions WHERE id = ?", (decision_id,)
+            )
+            row = await cursor.fetchone()
+            if row is not None:
+                await self._reindex_quietly(row[0])
+        return updated
 
     async def update_learning_usage(self, learning_id: str, success: bool) -> dict[str, Any]:
         """Update success/failure count for a learning."""

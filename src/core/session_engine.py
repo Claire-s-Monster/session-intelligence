@@ -4607,16 +4607,21 @@ class SessionIntelligenceEngine:
     # ===== SESSION SEARCH =====
 
     async def session_search(
-        self, query: str, search_type: str = "fulltext", limit: int = 20
+        self,
+        query: str,
+        search_type: str = "fulltext",
+        limit: int = 20,
+        project_name: str | None = None,
     ) -> SearchResults:
         """
-        Search across sessions using full-text search.
+        Search across sessions, decisions or learnings.
 
         Args:
-            query: Search query (supports FTS5 syntax for SQLite, simple
-                text for PostgreSQL)
-            search_type: Type of search - "fulltext", "tag", or "file"
+            query: websearch syntax on both backends: words are ANDed,
+                OR (any case),-word / -"phrase" negates, "quoted phrase"
+            search_type: "fulltext", "tag", "file", "learnings" or "decisions"
             limit: Maximum results to return
+            project_name: Optional exact project-name filter
 
         Returns:
             SearchResults with matching sessions
@@ -4628,7 +4633,10 @@ class SessionIntelligenceEngine:
         try:
             # Call database search_sessions method
             search_results = await self.database.search_sessions(
-                query=query, search_type=search_type, limit=limit
+                query=query,
+                search_type=search_type,
+                limit=limit,
+                project_name=project_name,
             )
 
             # Convert database results to SearchResult model instances

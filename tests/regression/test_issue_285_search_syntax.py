@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import inspect
+import json
+import re
 import sqlite3
 import uuid
 from datetime import UTC, datetime
@@ -225,8 +227,10 @@ class TestIndexMaintenance:
         )
         conn = backend._ensure_connected()
         real = conn.execute
+        executed: list[str] = []
 
         async def flaky(sql, *a, **k):
+            executed.append(sql.lstrip())
             if sql.lstrip().startswith("INSERT INTO session_search"):
                 raise sqlite3.OperationalError("boom")
             return await real(sql, *a, **k)
@@ -235,8 +239,38 @@ class TestIndexMaintenance:
         with pytest.raises(sqlite3.OperationalError):
             await backend._update_search_index("s1")
         monkeypatch.undo()
+        # The DELETE ran before the forced INSERT failure, and was rolled back.
+        delete_idx = next(
+            i for i, q in enumerate(executed) if q.startswith("DELETE FROM session_search")
+        )
+        insert_idx = next(
+            i for i, q in enumerate(executed) if q.startswith("INSERT INTO session_search")
+        )
+        assert delete_idx < insert_idx
         await conn.commit()
         assert len(await backend.search_sessions("walrus")) == 1
+
+    async def test_delete_session_removes_search_row(self, backend):
+        conn = backend._ensure_connected()
+        await conn.execute(
+            "INSERT INTO session_search (session_id, title, summary, decisions, notes, tags) "
+            "VALUES ('s1', 'T', 'manatee', '', '', '[]')"
+        )
+        await conn.commit()
+        cursor = await conn.execute("SELECT count(*) FROM session_search")
+        assert (await cursor.fetchone())[0] == 1
+        await backend.delete_session("s1")
+        cursor = await conn.execute("SELECT count(*) FROM session_search")
+        assert (await cursor.fetchone())[0] == 0
+
+    async def test_tags_are_json_decodable(self, backend):
+        await backend.save_session_summary(
+            {"session_id": "s1", "title": "T", "summary_markdown": "x", "tags": ["a", "b"]}
+        )
+        await backend._update_search_index("s1")
+        conn = backend._ensure_connected()
+        cursor = await conn.execute("SELECT tags FROM session_search WHERE session_id = 's1'")
+        assert json.loads((await cursor.fetchone())[0]) == ["a", "b"]
 
     async def test_startup_resumes_unindexed_sessions(self, tmp_path):
         path = str(tmp_path / "resume.db")
@@ -407,7 +441,10 @@ class TestPostgres:
         query, args = conn.calls[-1]
         assert "websearch_to_tsquery" in query
         assert "plainto_tsquery" not in query
-        assert "$3" in query
+        # $3 must constrain the rows: NULL-or-equals predicate on a project column.
+        assert re.search(
+            r"\$3::text IS NULL\s+OR\s+[\w.(), ]*project_name[\w.(), ]*\s*=\s*\$3", query
+        )
         assert args == ("a OR b", 5, "proj-x")
 
         await backend.search_sessions("a", search_type, 5)

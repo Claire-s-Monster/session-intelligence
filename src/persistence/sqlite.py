@@ -385,6 +385,8 @@ class SQLiteBackend(BaseDatabaseBackend):
                 self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
         self._connection: aiosqlite.Connection | None = None
+        # Serializes the read-then-replace of a session's FTS row (#285 review).
+        self._reindex_lock = asyncio.Lock()
         # File databases: board transactions run on a connection of their own,
         # so a commit() by another coroutine on the shared connection can never
         # commit a half-applied board transaction. SQLite's own write lock
@@ -1077,8 +1079,13 @@ class SQLiteBackend(BaseDatabaseBackend):
         await conn.execute("DELETE FROM agent_executions WHERE session_id = ?", (session_id,))
 
         cursor = await conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+        deleted = cursor.rowcount > 0
+        try:  # a reused session id must not inherit the old FTS row
+            await conn.execute("DELETE FROM session_search WHERE session_id = ?", (session_id,))
+        except aiosqlite.OperationalError:
+            pass  # index table absent (setup skipped)
         await conn.commit()
-        return cursor.rowcount > 0
+        return deleted
 
     async def find_session_by_name(
         self, session_name: str, project_name: str | None = None
@@ -2408,13 +2415,20 @@ class SQLiteBackend(BaseDatabaseBackend):
             logger.warning(f"search index update failed for {session_id}: {e}")
 
     async def _update_search_index(self, session_id: str) -> None:
-        """Update FTS index for a session."""
+        """Update FTS index for a session (serialized so snapshots cannot interleave)."""
+        async with self._reindex_lock:
+            await self._update_search_index_locked(session_id)
+
+    async def _update_search_index_locked(self, session_id: str) -> None:
         conn = self._ensure_connected()
 
         # Gather all searchable content for this session
         await self.get_session(session_id)
         summary = await self.get_session_summary(session_id)
-        decisions = await self.query_decisions_by_session(session_id, limit=1_000_000)
+        # Live decisions only, matching the dedicated decisions search.
+        decisions = await self.query_decisions_by_session(
+            session_id, limit=1_000_000, exclude_superseded=True
+        )
 
         # Build searchable content (any column may be NULL)
         s = summary or {}
@@ -2431,7 +2445,8 @@ class SQLiteBackend(BaseDatabaseBackend):
         notes_rows = await cursor.fetchall()
         notes_text = " ".join(row[0] or "" for row in notes_rows)
 
-        tags_text = " ".join(str(t) for t in (s.get("tags") or []))
+        # JSON array text: decodable by session_search and still tokenized by FTS5.
+        tags_text = json.dumps([str(t) for t in (s.get("tags") or [])])
 
         # Delete existing entry and insert new one; a failed insert must not
         # leave the DELETE pending on the shared connection.
@@ -2900,9 +2915,18 @@ class SQLiteBackend(BaseDatabaseBackend):
 
     async def update_decision(self, decision_id: str, **fields: Any) -> bool:
         """Edit content fields of a decision in place. Returns False if not found."""
-        return await self._update_fields(
+        updated = await self._update_fields(
             "decisions", decision_id, fields, UPDATABLE_DECISION_FIELDS
         )
+        if updated:
+            conn = self._ensure_connected()
+            cursor = await conn.execute(
+                "SELECT session_id FROM decisions WHERE id = ?", (decision_id,)
+            )
+            row = await cursor.fetchone()
+            if row is not None:
+                await self._reindex_quietly(row[0])
+        return updated
 
     async def update_learning_usage(self, learning_id: str, success: bool) -> dict[str, Any]:
         """Update success/failure count for a learning."""

@@ -1130,6 +1130,7 @@ class SessionIntelligenceEngine:
                 result.project_path_source = path_source(
                     recorded, usable_project_path(project_path)
                 )
+            await self._fill_parent_project(result)
             return result
         except SessionContextRequiredError:
             raise
@@ -1377,6 +1378,32 @@ class SessionIntelligenceEngine:
             moved_from=moved_from,
             moved_counts=moved_counts if moved_from is not None else None,
         )
+
+    async def _fill_parent_project(self, result: SessionResult) -> None:
+        """Fill ``parent_project_name`` from the projects table when still unset.
+
+        A lookup failure is logged and leaves the field null.
+        """
+        if result.parent_project_name is not None or not self.database:
+            return
+        data = result.session_data
+        if data is None:
+            # e.g. the resume filesystem fallback returns no session_data but
+            # caches the loaded session under its id.
+            data = self.session_cache.get(result.session_id)
+        if data is None:
+            return
+        name = data.get("project_name") if isinstance(data, dict) else data.project_name
+        if not name or name in (UNBOUND, "unknown"):
+            return
+        try:
+            project = await self.database.get_project(name)
+        except Exception as e:
+            # %r-style escaping keeps caller-supplied newlines out of the log.
+            debug_logger.warning(f"Parent project lookup skipped for {name!r}: {e!r}")
+            return
+        if project:
+            result.parent_project_name = project["parent_name"]
 
     async def _finish_create(
         self, result: SessionResult, parent_project_name: str | None

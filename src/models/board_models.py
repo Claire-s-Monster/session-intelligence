@@ -59,6 +59,19 @@ class PushTarget(BaseModel):
     delivery_key: str | None = None
 
 
+class CoalescedMember(BaseModel):
+    """A member absent from push_to who IS on the board and still owed the post.
+
+    throttled: queued by the 15-minute push throttle, delivered in a later
+    bundled push. leased: owed but leased to an earlier hand-out (replay only).
+    No session_uuid, for the same reason as PushTarget.
+    """
+
+    address: BoardAddress
+    member_id: int
+    reason: Literal["throttled", "leased"]
+
+
 class PostResult(BaseModel):
     seq: int | None
     push_to: list[PushTarget] = Field(default_factory=list)
@@ -66,6 +79,7 @@ class PostResult(BaseModel):
     replayed: bool = False
     # Replay only: owed deliveries still leased to an earlier hand-out.
     leased_count: int = 0
+    coalesced: list[CoalescedMember] = Field(default_factory=list)
 
 
 class OpenResult(BaseModel):
@@ -73,6 +87,7 @@ class OpenResult(BaseModel):
     seq: int | None
     push_to: list[PushTarget] = Field(default_factory=list)
     coalesced_count: int = 0
+    coalesced: list[CoalescedMember] = Field(default_factory=list)
     skipped: list[BoardAddress] = Field(default_factory=list)
 
 

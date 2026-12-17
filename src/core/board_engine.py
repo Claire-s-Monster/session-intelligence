@@ -35,6 +35,7 @@ from models.board_models import (
     BoardAddress,
     BoardCaller,
     BoardRef,
+    CoalescedMember,
     OpenResult,
     PostResult,
     PostView,
@@ -689,14 +690,20 @@ class BoardEngine:
             return await self._replay(tx, board, author_uuid, idempotency_key, now)
         seq = int(inserted[0]["seq"])
 
-        queued = 0
+        queued: list[CoalescedMember] = []
         cutoff = now - PUSH_THROTTLE
         addressed_ids = {a["member_id"] for a in (to or [])}
         for member in await self._eligible(tx, board, kind, author_uuid, invite_member_ids or []):
             last = as_datetime(member["last_pushed_at"])
             urgent = kind in URGENT_KINDS or kind == "invite" or member["id"] in addressed_ids
             if not urgent and last is not None and last > cutoff:
-                queued += 1
+                queued.append(
+                    CoalescedMember(
+                        address=_address(member["name"], member["ref"]),
+                        member_id=int(member["id"]),
+                        reason="throttled",
+                    )
+                )
                 await tx.execute(
                     "INSERT INTO board_pushes (post_seq, member_id, state, created_at) "
                     "VALUES (?, ?, 'queued', ?)",
@@ -729,7 +736,12 @@ class BoardEngine:
                 member["id"],
             )
         owed = await self._push_targets(tx, "pu.post_seq = ?", (seq,))
-        return PostResult(seq=seq, push_to=[t for _, t in owed], coalesced_count=queued)
+        return PostResult(
+            seq=seq,
+            push_to=[t for _, t in owed],
+            coalesced_count=len(queued),
+            coalesced=sorted(queued, key=lambda m: (m.address.name, m.address.ref or "")),
+        )
 
     async def _replay(
         self,
@@ -755,22 +767,42 @@ class BoardEngine:
             raise BoardError("conflict", "post conflicted but the original was not found")
         seq = int(post["seq"])
         owed = await self._push_targets(tx, "pu.post_seq = ?", (seq,), claim_at=now)
-        row = await tx.fetchrow(
-            "SELECT COUNT(*) AS n FROM board_pushes WHERE post_seq = ? "
-            "AND state IN ('coalesced', 'queued', 'bundled')",
+        handed = {int(r["push_id"]) for r, _ in owed}
+        rows = await tx.fetch(
+            "SELECT pu.id AS push_id, pu.state, "
+            "COALESCE(pu.origin_member_id, pu.member_id) AS ack_id, "
+            f"{_MEMBER_NAME} AS name, {_MEMBER_REF} AS ref "
+            "FROM board_pushes pu JOIN board_members m ON m.id = pu.member_id "
+            "LEFT JOIN board_sessions s ON s.session_uuid = m.session_uuid "
+            "WHERE pu.post_seq = ? AND pu.state IN ('coalesced', 'queued', 'bundled', 'owed') "
+            f"ORDER BY {_MEMBER_NAME}, COALESCE({_MEMBER_REF}, ''), pu.id",
             seq,
         )
-        all_owed = await tx.fetchrow(
-            "SELECT COUNT(*) AS n FROM board_pushes pu JOIN board_members m ON m.id = pu.member_id "
-            "WHERE pu.post_seq = ? AND pu.state = 'owed'",
-            seq,
-        )
+        throttled = [
+            CoalescedMember(
+                address=_address(r["name"], r["ref"]),
+                member_id=int(r["ack_id"]),
+                reason="throttled",
+            )
+            for r in rows
+            if r["state"] != "owed"
+        ]
+        leased = [
+            CoalescedMember(
+                address=_address(r["name"], r["ref"]),
+                member_id=int(r["ack_id"]),
+                reason="leased",
+            )
+            for r in rows
+            if r["state"] == "owed" and int(r["push_id"]) not in handed
+        ]
         return PostResult(
             seq=seq,
             push_to=[t for _, t in owed],
-            coalesced_count=int(row["n"]) if row else 0,
+            coalesced_count=len(throttled),
             replayed=True,
-            leased_count=(int(all_owed["n"]) if all_owed else 0) - len(owed),
+            leased_count=len(leased),
+            coalesced=throttled + leased,
         )
 
     # -------------------------------------------------------------------- tools
@@ -930,6 +962,7 @@ class BoardEngine:
             seq=post.seq if post else None,
             push_to=post.push_to if post else [],
             coalesced_count=post.coalesced_count if post else 0,
+            coalesced=post.coalesced if post else [],
             skipped=skipped,
         ).model_dump() | {"status": "success"}
 
@@ -1024,6 +1057,7 @@ class BoardEngine:
             seq=post.seq if post else None,
             push_to=post.push_to if post else [],
             coalesced_count=post.coalesced_count if post else 0,
+            coalesced=post.coalesced if post else [],
             skipped=skipped,
         ).model_dump() | {"status": "success"}
 
@@ -2046,6 +2080,7 @@ class BoardEngine:
             "seq": post.seq,
             "push_to": [t.model_dump() for t in post.push_to],
             "coalesced_count": post.coalesced_count,
+            "coalesced": [m.model_dump() for m in post.coalesced],
         }
 
     @_guard

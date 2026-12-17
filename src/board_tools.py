@@ -200,7 +200,9 @@ def build_board_registry(
         "'(+N queued: seq a, b; /board read <slug>)'. Queued pushes the author never sent "
         "are promoted by board_owed once the window ends, and fall back to the digest "
         "after 30 min. Returns {seq, push_to[{address, member_id, line, "
-        "addressed?, delivery_key}], coalesced_count (= queued)}; send each push_to line with "
+        "addressed?, delivery_key}], coalesced_count (= queued), coalesced[{address, "
+        "member_id, reason}]}; a member in coalesced (throttled or leased) is on the board "
+        "and queued, not missing; send each push_to line with "
         "SendMessage, then board_mark_pushed. "
         "delivery_key is stable per delivery, so a "
         "repeated send can be dropped. Each hand-out leases its deliveries for 10 min. "
@@ -335,7 +337,8 @@ def build_board_registry(
         "Round-table board: the owner hands the board to a member, or a member claims it "
         "when the owner is gone (3 days unseen or last push failed). Writes a handoff post "
         "addressed to the incoming owner (unless they are the caller) and returns "
-        "{owner, seq, push_to, coalesced_count}; send push_to like board_post's. "
+        "{owner, seq, push_to, coalesced_count, coalesced[{address, member_id, reason}]}; "
+        "send push_to like board_post's. "
         "stale_member when the named member's session has not claimed its name for 3 days.",
         {**caller, "slug": SLUG_SCHEMA, "new_owner": ADDRESS_SCHEMA},
         ["caller", "slug", "new_owner"],

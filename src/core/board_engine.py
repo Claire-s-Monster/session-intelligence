@@ -1516,7 +1516,13 @@ class BoardEngine:
                 )
                 if prior is not None:
                     replay = await self._replay(tx, board, c.session_uuid, idempotency_key, now)
-                    return replay.model_dump() | {"status": "success"}
+                    out = replay.model_dump() | {"status": "success"}
+                    still = await self._member(tx, board["id"], c.session_uuid)
+                    if still is None or still["role"] not in ("owner", "member"):
+                        # A former member keeps the counts but not the names of
+                        # the other members that were queued or leased.
+                        out["coalesced"] = []
+                    return out
             await self._active_member(tx, board, c.session_uuid)
             self._open(board)
             if kind == "decided" and board["owner_uuid"] != c.session_uuid:

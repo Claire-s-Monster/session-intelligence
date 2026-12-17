@@ -310,6 +310,7 @@ async def test_urgent_and_addressed_members_are_not_coalesced(board, clock):
     urgent = await post(board, owner, kind="decided", summary="done")
     assert urgent["coalesced"] == []
     assert urgent["coalesced_count"] == 0
+    assert {t["address"]["name"] for t in urgent["push_to"]} == {"member0", "member1"}
 
 
 async def test_replay_lists_the_same_throttled_members(board, clock):
@@ -322,6 +323,19 @@ async def test_replay_lists_the_same_throttled_members(board, clock):
     assert retry["coalesced"] == first["coalesced"]
     assert retry["coalesced_count"] == first["coalesced_count"] == 2
     assert retry["leased_count"] == 0
+
+
+async def test_replay_by_former_member_hides_coalesced_names_but_keeps_counts(board, clock):
+    owner, (m0, m1) = await team(board)
+    await post(board, m0, kind="update", summary="first")
+    clock.advance(minutes=1)
+    first = await post(board, m0, summary="second", idempotency_key="k")
+    assert first["coalesced_count"] == 2
+    assert (await board.board_leave(caller=m0, slug="hb-api"))["status"] == "success"
+    retry = await post(board, m0, summary="second", idempotency_key="k")
+    assert retry["replayed"] is True
+    assert retry["coalesced"] == []
+    assert retry["coalesced_count"] == 2
 
 
 async def _member_ids(db, *callers):

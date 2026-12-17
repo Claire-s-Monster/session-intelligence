@@ -285,6 +285,59 @@ async def test_normal_post_inside_window_is_queued_then_bundled_into_next_push(b
     assert {r["bundled_into"] for r in bundled} == carriers
 
 
+def _coalesced_names(out):
+    return sorted((c["address"]["name"], c["reason"]) for c in out["coalesced"])
+
+
+async def test_throttled_post_lists_who_was_coalesced(board, clock):
+    owner, (m0, m1) = await team(board)
+    await post(board, m0, kind="update", summary="first")
+    clock.advance(minutes=1)
+    second = await post(board, m0, kind="blocked", summary="second")
+    assert second["push_to"] == []
+    assert second["coalesced_count"] == len(second["coalesced"]) == 2
+    assert _coalesced_names(second) == [("member1", "throttled"), ("owner", "throttled")]
+    assert all("session_uuid" not in c for c in second["coalesced"])
+
+
+async def test_urgent_and_addressed_members_are_not_coalesced(board, clock):
+    owner, (m0, m1) = await team(board)
+    await post(board, m0, kind="update", summary="first")
+    clock.advance(minutes=1)
+    out = await post(board, m0, kind="handoff", summary="over", to=[{"name": "member1"}])
+    assert [t["address"]["name"] for t in out["push_to"]] == ["member1"]
+    assert _coalesced_names(out) == [("owner", "throttled")]
+    urgent = await post(board, owner, kind="decided", summary="done")
+    assert urgent["coalesced"] == []
+    assert urgent["coalesced_count"] == 0
+    assert {t["address"]["name"] for t in urgent["push_to"]} == {"member0", "member1"}
+
+
+async def test_replay_lists_the_same_throttled_members(board, clock):
+    owner, (m0, m1) = await team(board)
+    await post(board, m0, kind="update", summary="first")
+    clock.advance(minutes=1)
+    first = await post(board, m0, summary="second", idempotency_key="k")
+    retry = await post(board, m0, summary="second", idempotency_key="k")
+    assert retry["replayed"] is True
+    assert retry["coalesced"] == first["coalesced"]
+    assert retry["coalesced_count"] == first["coalesced_count"] == 2
+    assert retry["leased_count"] == 0
+
+
+async def test_replay_by_former_member_hides_coalesced_names_but_keeps_counts(board, clock):
+    owner, (m0, m1) = await team(board)
+    await post(board, m0, kind="update", summary="first")
+    clock.advance(minutes=1)
+    first = await post(board, m0, summary="second", idempotency_key="k")
+    assert first["coalesced_count"] == 2
+    assert (await board.board_leave(caller=m0, slug="hb-api"))["status"] == "success"
+    retry = await post(board, m0, summary="second", idempotency_key="k")
+    assert retry["replayed"] is True
+    assert retry["coalesced"] == []
+    assert retry["coalesced_count"] == 2
+
+
 async def _member_ids(db, *callers):
     out = []
     for c in callers:
@@ -458,6 +511,20 @@ async def test_retry_after_unsent_push_still_lists_owed_receivers(board, clock):
     clock.advance(minutes=11)  # past the first hand-out's lease
     retry = await post(board, m0, summary="x", idempotency_key="k")
     assert [t["member_id"] for t in retry["push_to"]] == [first["push_to"][1]["member_id"]]
+
+
+async def test_replay_lists_leased_members_with_reason_leased(board):
+    owner, (m0, _m1) = await team(board)
+    first = await post(board, m0, summary="x", idempotency_key="k")
+    retry = await post(board, m0, summary="x", idempotency_key="k")
+    assert retry["push_to"] == []
+    assert retry["leased_count"] == len(retry["coalesced"]) == 2
+    assert retry["coalesced_count"] == 0
+    assert {c["reason"] for c in retry["coalesced"]} == {"leased"}
+    assert sorted(c["member_id"] for c in retry["coalesced"]) == sorted(
+        t["member_id"] for t in first["push_to"]
+    )
+    assert all("session_uuid" not in c for c in retry["coalesced"])
 
 
 # ------------------------------------------------------------------ read cursor
@@ -677,6 +744,7 @@ async def test_transfer_by_owner_writes_handoff(board, db):
     )
     assert out["status"] == "success"
     assert out["owner"] == "member0"
+    assert out["coalesced"] == []
     roles = {
         r["session_uuid"]: r["role"]
         for r in await rows(db, "SELECT session_uuid, role FROM board_members")

@@ -3940,10 +3940,13 @@ class SessionIntelligenceEngine:
         max_decisions: int | None = None,
         since_days: int | None = None,
         exclude_superseded: bool = True,
+        insert_only: bool = False,
     ) -> NotebookResult:
         """Async version: Generate notebook with full database queries.
 
         Args:
+            insert_only: Insert the row only if absent; status "exists" (and no
+                write) when a row is already there (issue #276).
             project_path: Absolute path scoping resolution by project_name
                 (and the project_name derived from it when none is given),
                 same semantics as session_log_learning. Ignored when
@@ -4184,6 +4187,32 @@ class SessionIntelligenceEngine:
             # than leaving the caller to infer "no file" from a null
             # file_path, which conflated "not requested", "filesystem
             # disabled", and "write failed" into the same signal.
+            # The file is written AFTER the database insert so an insert_only
+            # conflict leaves an existing notebook file untouched (#276).
+            # Save to database
+            search_indexed = False
+            if save_to_database and self.database:
+                summary_row = {
+                    "session_id": session_id,
+                    "title": title,
+                    "summary_markdown": summary_markdown,
+                    "authored_body": body,
+                    "key_changes": key_changes,
+                    "tags": tags,
+                    "created_at": datetime.now(UTC),
+                }
+                if insert_only:
+                    # Issue #276: never overwrite a row a racing writer created.
+                    if not await self.database.insert_session_summary_if_absent(summary_row):
+                        return NotebookResult(
+                            session_id=session_id,
+                            status="exists",
+                            message="Notebook already exists",
+                        )
+                else:
+                    await self.database.save_session_summary(summary_row)
+                search_indexed = True
+
             file_path = None
             if not save_to_file:
                 file_status = "skipped: save_to_file=false"
@@ -4196,22 +4225,6 @@ class SessionIntelligenceEngine:
                 except OSError as e:
                     debug_logger.debug(f"Notebook file write failed for {session_id}: {e}")
                     file_status = f"failed: {e}"
-
-            # Save to database
-            search_indexed = False
-            if save_to_database and self.database:
-                await self.database.save_session_summary(
-                    {
-                        "session_id": session_id,
-                        "title": title,
-                        "summary_markdown": summary_markdown,
-                        "authored_body": body,
-                        "key_changes": key_changes,
-                        "tags": tags,
-                        "created_at": datetime.now(UTC),
-                    }
-                )
-                search_indexed = True
 
             return NotebookResult(
                 session_id=session_id,
@@ -4909,6 +4922,45 @@ class SessionIntelligenceEngine:
         new_body, heading, error = insert_after_section(existing, section or "", body)
         return new_body or "", heading, error
 
+    async def _write_notebook_update(
+        self,
+        session_id: str,
+        project_name: str | None,
+        mode: str,
+        body: str | None,
+        title: str | None,
+        section: str | None,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Write an update to an existing notebook; returns (error_result, inserted_after).
+
+        append / insert_after_section read-modify-write inside one locked
+        transaction so concurrent writers cannot lose each other's text (#276);
+        replace is a blind write.
+        """
+        assert self.database is not None
+        if mode == "replace":
+            if not await self.database.update_session_summary_body(
+                session_id, authored_body=body, title=title
+            ):
+                return await self._notebook_missing_error(session_id, project_name), None
+            return None, None
+
+        def compose(existing_body: str | None) -> tuple[str | None, tuple[str | None, str | None]]:
+            new_body, heading, error = self._compose_notebook_body(
+                existing_body or "", mode, body or "", section
+            )
+            return (None if error else new_body), (heading, error)
+
+        found, extra = await self.database.modify_session_summary_body(
+            session_id, compose, title=title
+        )
+        if not found:
+            return await self._notebook_missing_error(session_id, project_name), None
+        heading, error = extra
+        if error:
+            return {"status": "error", "session_id": session_id, "message": error}, None
+        return None, heading
+
     async def _notebook_missing_error(
         self, session_id: str, project_name: str | None
     ) -> dict[str, Any]:
@@ -5134,33 +5186,31 @@ class SessionIntelligenceEngine:
             if existing is None:
                 if not (create_if_missing and mode != "insert_after_section" and body is not None):
                     return await self._notebook_missing_error(session_id, project_name)
+                # insert_only: a racing creator must not be overwritten (#276).
                 created_result = await self.session_create_notebook_async(
-                    session_id=session_id, title=title, body=body, save_to_file=False
+                    session_id=session_id,
+                    title=title,
+                    body=body,
+                    save_to_file=False,
+                    insert_only=True,
                 )
-                if created_result.status != "success":
+                if created_result.status == "success":
+                    created = True
+                elif created_result.status != "exists":
                     return {
                         "status": "error",
                         "session_id": session_id,
                         "message": created_result.message or "Failed to create notebook",
                     }
-                created = True
                 existing = await self.database.get_session_summary(session_id) or {}
 
-            new_body = body
             inserted_after: str | None = None
-            if mode != "replace" and not created:
-                new_body, inserted_after, compose_error = self._compose_notebook_body(
-                    existing.get("authored_body") or "", mode, body or "", section
-                )
-                if compose_error:
-                    return {"status": "error", "session_id": session_id, "message": compose_error}
-
             if not created:
-                updated = await self.database.update_session_summary_body(
-                    session_id, authored_body=new_body, title=title
+                failure, inserted_after = await self._write_notebook_update(
+                    session_id, project_name, mode, body, title, section
                 )
-                if not updated:
-                    return await self._notebook_missing_error(session_id, project_name)
+                if failure is not None:
+                    return failure
 
             updated_fields = [
                 name for name, value in (("body", body), ("title", title)) if value is not None

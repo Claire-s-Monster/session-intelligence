@@ -4187,19 +4187,8 @@ class SessionIntelligenceEngine:
             # than leaving the caller to infer "no file" from a null
             # file_path, which conflated "not requested", "filesystem
             # disabled", and "write failed" into the same signal.
-            file_path = None
-            if not save_to_file:
-                file_status = "skipped: save_to_file=false"
-            elif not self.use_filesystem:
-                file_status = "skipped: filesystem persistence disabled"
-            else:
-                try:
-                    file_path = self._save_notebook_to_file(session_id, notebook)
-                    file_status = "written"
-                except OSError as e:
-                    debug_logger.debug(f"Notebook file write failed for {session_id}: {e}")
-                    file_status = f"failed: {e}"
-
+            # The file is written AFTER the database insert so an insert_only
+            # conflict leaves an existing notebook file untouched (#276).
             # Save to database
             search_indexed = False
             if save_to_database and self.database:
@@ -4223,6 +4212,19 @@ class SessionIntelligenceEngine:
                 else:
                     await self.database.save_session_summary(summary_row)
                 search_indexed = True
+
+            file_path = None
+            if not save_to_file:
+                file_status = "skipped: save_to_file=false"
+            elif not self.use_filesystem:
+                file_status = "skipped: filesystem persistence disabled"
+            else:
+                try:
+                    file_path = self._save_notebook_to_file(session_id, notebook)
+                    file_status = "written"
+                except OSError as e:
+                    debug_logger.debug(f"Notebook file write failed for {session_id}: {e}")
+                    file_status = f"failed: {e}"
 
             return NotebookResult(
                 session_id=session_id,

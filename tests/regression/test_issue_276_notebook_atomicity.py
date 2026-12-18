@@ -98,7 +98,7 @@ async def _body(db, sid):
 
 
 async def _blocked_or_done(db, task, timeout=5.0):
-    """Wait until `task` finished or some backend in this database waits on a lock."""
+    """Wait until `task` finished or a session_summaries query is blocked by another backend."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     while loop.time() < deadline:
@@ -107,7 +107,9 @@ async def _blocked_or_done(db, task, timeout=5.0):
         async with db._pool.acquire() as conn:
             n = await conn.fetchval(
                 "SELECT COUNT(*) FROM pg_stat_activity "
-                "WHERE wait_event_type = 'Lock' AND datname = current_database()"
+                "WHERE wait_event_type = 'Lock' AND datname = current_database() "
+                "AND cardinality(pg_blocking_pids(pid)) > 0 "
+                "AND query ILIKE '%session_summaries%' AND pid <> pg_backend_pid()"
             )
         if n > 0:
             return

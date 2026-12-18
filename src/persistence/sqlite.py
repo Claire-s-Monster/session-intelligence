@@ -1592,6 +1592,66 @@ class SQLiteBackend(BaseDatabaseBackend):
         await conn.commit()
         await self._reindex_quietly(summary_data["session_id"])
 
+    async def insert_session_summary_if_absent(self, summary_data: dict[str, Any]) -> bool:
+        """Insert a notebook row unless one exists; True only when this call inserted."""
+        async with self.board_tx() as tx:
+            inserted = await tx.execute(
+                "INSERT INTO session_summaries "
+                "(session_id, title, summary_markdown, authored_body, key_changes, tags, "
+                "created_at) VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(session_id) DO NOTHING",
+                summary_data["session_id"],
+                summary_data.get("title"),
+                summary_data.get("summary_markdown"),
+                summary_data.get("authored_body"),
+                json.dumps(summary_data.get("key_changes", [])),
+                json.dumps(summary_data.get("tags", [])),
+                summary_data.get("created_at", self._get_timestamp()),
+            )
+        if inserted > 0:
+            await self._reindex_quietly(summary_data["session_id"])
+        return inserted > 0
+
+    async def modify_session_summary_body(
+        self,
+        session_id: str,
+        compose: Callable[[str | None], tuple[str | None, Any]],
+        title: str | None = None,
+    ) -> tuple[bool, Any]:
+        """Atomically read-modify-write authored_body in one BEGIN IMMEDIATE tx.
+
+        ``compose(existing_body)`` returns ``(new_body, extra)``; a ``None``
+        new_body writes nothing. Returns ``(row_found, extra)``.
+        """
+        written = False
+        async with self.board_tx() as tx:
+            row = await tx.fetchrow(
+                "SELECT authored_body FROM session_summaries WHERE session_id = ?",
+                session_id,
+            )
+            if row is None:
+                return False, None
+            new_body, extra = compose(row["authored_body"])
+            if new_body is not None:
+                if title is None:
+                    await tx.execute(
+                        "UPDATE session_summaries SET authored_body = ? WHERE session_id = ?",
+                        new_body,
+                        session_id,
+                    )
+                else:
+                    await tx.execute(
+                        "UPDATE session_summaries SET authored_body = ?, title = ? "
+                        "WHERE session_id = ?",
+                        new_body,
+                        title,
+                        session_id,
+                    )
+                written = True
+        if written:
+            await self._reindex_quietly(session_id)
+        return True, extra
+
     async def update_session_summary_body(
         self, session_id: str, authored_body: str | None = None, title: str | None = None
     ) -> bool:

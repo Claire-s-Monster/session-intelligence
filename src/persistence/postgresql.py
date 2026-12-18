@@ -20,7 +20,7 @@ import asyncio
 import hashlib
 import json
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -1734,6 +1734,64 @@ class PostgreSQLBackend(BaseDatabaseBackend):
                 json.dumps(summary_data.get("tags", [])),
                 created_at,
             )
+
+    async def insert_session_summary_if_absent(self, summary_data: dict[str, Any]) -> bool:
+        """Insert a notebook row unless one exists; True only when this call inserted."""
+        created_at = summary_data.get("created_at", self._get_timestamp())
+        if isinstance(created_at, str):
+            created_at = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+        async with self.board_tx() as tx:
+            inserted = await tx.execute(
+                "INSERT INTO session_summaries "
+                "(session_id, title, summary_markdown, authored_body, key_changes, tags, "
+                "created_at) VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT (session_id) DO NOTHING",
+                summary_data["session_id"],
+                summary_data.get("title"),
+                summary_data.get("summary_markdown"),
+                summary_data.get("authored_body"),
+                json.dumps(summary_data.get("key_changes", [])),
+                json.dumps(summary_data.get("tags", [])),
+                created_at,
+            )
+        return inserted > 0
+
+    async def modify_session_summary_body(
+        self,
+        session_id: str,
+        compose: Callable[[str | None], tuple[str | None, Any]],
+        title: str | None = None,
+    ) -> tuple[bool, Any]:
+        """Atomically read-modify-write authored_body under a row lock.
+
+        ``compose(existing_body)`` returns ``(new_body, extra)``; a ``None``
+        new_body writes nothing. Returns ``(row_found, extra)``.
+        """
+        async with self.board_tx() as tx:
+            row = await tx.fetchrow(
+                "SELECT authored_body FROM session_summaries WHERE session_id = ? FOR UPDATE",
+                session_id,
+            )
+            if row is None:
+                return False, None
+            new_body, extra = compose(row["authored_body"])
+            if new_body is None:
+                return True, extra
+            if title is None:
+                await tx.execute(
+                    "UPDATE session_summaries SET authored_body = ? WHERE session_id = ?",
+                    new_body,
+                    session_id,
+                )
+            else:
+                await tx.execute(
+                    "UPDATE session_summaries SET authored_body = ?, title = ? "
+                    "WHERE session_id = ?",
+                    new_body,
+                    title,
+                    session_id,
+                )
+            return True, extra
 
     async def update_session_summary_body(
         self, session_id: str, authored_body: str | None = None, title: str | None = None

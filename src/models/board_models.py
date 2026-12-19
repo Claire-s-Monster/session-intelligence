@@ -8,14 +8,16 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .session_models import SUMMARY_MAX_CHARS
 
-BOARD_POST_KINDS = ("update", "blocked", "decided", "handoff")
-PUSHING_KINDS = frozenset({"update", "blocked", "decided", "handoff", "invite", "close"})
+BOARD_POST_KINDS = ("update", "blocked", "decided", "handoff", "report", "brief")
+# "brief" never pushes. "report" pushes on the parent board only (the sub-board
+# copy is written silent).
+PUSHING_KINDS = frozenset({"update", "blocked", "decided", "handoff", "report", "invite", "close"})
 # Pushed immediately, ignoring the 15-minute window (handoff only for its addressees).
 URGENT_KINDS = frozenset({"decided", "close"})
 MAX_TO_ADDRESSES = 10
 
 BoardMode = Literal["now", "later"]
-RefType = Literal["commit", "pr", "path", "url"]
+RefType = Literal["commit", "pr", "path", "url", "board"]
 
 
 class BoardCaller(BaseModel):
@@ -109,6 +111,10 @@ class ReadResult(BaseModel):
     owner: str
     posts: list[PostView]
     more: bool = False
+    # Anchor seq when older posts were skipped (page back with before_seq), or
+    # the oldest returned seq of a before_seq page that has older posts; else None.
+    earlier_before_seq: int | None = None
+    sub_boards: list[dict[str, Any]] = Field(default_factory=list)
 
 
 def error_result(code: str, message: str, **extra: Any) -> dict[str, Any]:

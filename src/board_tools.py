@@ -57,7 +57,7 @@ _ERRORS = (
     "invalid_params, invalid_kind, invalid_refs, unknown_board, unknown_post, "
     "unknown_address, board_closed, not_member, not_owner, not_author, already_owner, "
     "owner_must_transfer, not_needs_user, slug_taken, over_length, ambiguous_address, "
-    "stale_member, cannot_remove_owner."
+    "stale_member, cannot_remove_owner, open_sub_boards (lists `sub_boards` slugs)."
 )
 
 _CALLER_EX = {"session_uuid": "0a1b2c3d-0000-4000-8000-000000000001", "session_name": "event-bus"}
@@ -110,7 +110,10 @@ def build_board_registry(
         "Round-table board: open a board about one interface or contract and invite sessions. "
         f"contract <= {SUMMARY_MAX_CHARS} chars (rejected, never truncated). Returns "
         "{board_id, seq, push_to[{address, member_id, line}]}; the invitees are pushed only when "
-        "mode=now (the push_to of board_open and board_invite is about invites only).",
+        "mode=now (the push_to of board_open and board_invite is about invites only). "
+        "parent=<slug> opens a SUB-board of that board (one level only; you must be an "
+        "owner/member of an open parent, else unknown_board, board_closed, not_member or "
+        "invalid_params); parent members are not auto-invited.",
         {
             **caller,
             "slug": {"type": "string", "description": "Unique slug, e.g. hb-compat-event-api"},
@@ -118,6 +121,7 @@ def build_board_registry(
             "contract": {"type": "string", "maxLength": SUMMARY_MAX_CHARS},
             "invitees": INVITEES_SCHEMA,
             "mode": MODE_SCHEMA,
+            "parent": {"type": "string", "description": "Slug of the parent board (sub-board)"},
         },
         ["caller", "slug", "title", "contract"],
         [
@@ -187,7 +191,15 @@ def build_board_registry(
         wrap,
         engine.board_post,
         "Round-table board: post to a board you are a member of. kind update|blocked|decided|"
-        "handoff (decided is owner-only). summary <= "
+        "handoff|report|brief (decided and brief are owner-only). brief is a standing "
+        "re-statement that never pushes: a member's first read starts at the newest "
+        "brief/report (earlier_before_seq says older posts were skipped). report is posted "
+        "on a SUB-board slug by its owner, who must still be an owner/member of the open "
+        "parent: it writes ONE post on the parent (author you, refs + {type: board, value: "
+        "sub slug}) with a normal throttled push, and a silent copy on the sub-board; the "
+        "result is the PARENT post's {seq, push_to, ...}; errors not_owner, invalid_params "
+        "(no parent), board_closed, not_member; idempotency_key retries return the original. "
+        "summary <= "
         f"{SUMMARY_MAX_CHARS} chars (rejected, never truncated). kind=handoff REQUIRES `to` "
         "(1-10 {name, ref?} members of this board, resolved like invitees; the author is "
         "dropped; errors unknown_address, ambiguous_address, not_member, invalid_params); "
@@ -213,7 +225,10 @@ def build_board_registry(
         {
             **caller,
             "slug": SLUG_SCHEMA,
-            "kind": {"type": "string", "enum": ["update", "blocked", "decided", "handoff"]},
+            "kind": {
+                "type": "string",
+                "enum": ["update", "blocked", "decided", "handoff", "report", "brief"],
+            },
             "summary": {"type": "string", "maxLength": SUMMARY_MAX_CHARS},
             "what_changed": {"type": "string"},
             "needs_user": {"type": "boolean", "default": False},
@@ -222,7 +237,10 @@ def build_board_registry(
                 "items": {
                     "type": "object",
                     "properties": {
-                        "type": {"type": "string", "enum": ["commit", "pr", "path", "url"]},
+                        "type": {
+                            "type": "string",
+                            "enum": ["commit", "pr", "path", "url", "board"],
+                        },
                         "value": {"type": "string"},
                     },
                     "required": ["type", "value"],
@@ -286,11 +304,16 @@ def build_board_registry(
     r["board_read"] = _tool(
         wrap,
         engine.board_read,
-        "Round-table board: read unread posts in seq order and advance your read cursor.",
+        "Round-table board: read unread posts in seq order and advance your read cursor. "
+        "At cursor 0 on a board with a brief/report, starts at the newest one. Returns "
+        "{posts, more, earlier_before_seq, sub_boards[{slug, title, owner}]}. before_seq=N "
+        "instead returns up to `limit` posts with seq < N (oldest first, cursor untouched); "
+        "pass the returned earlier_before_seq as the next before_seq (null = none older).",
         {
             **caller,
             "slug": SLUG_SCHEMA,
             "limit": {"type": "integer", "default": 20, "minimum": 1, "maximum": 100},
+            "before_seq": {"type": "integer", "minimum": 1},
         },
         ["caller", "slug"],
         [{"caller": _CALLER_EX, "slug": "hb-compat-event-api", "limit": 20}],
@@ -348,11 +371,37 @@ def build_board_registry(
         wrap,
         engine.board_close,
         "Round-table board: the owner closes a board with a closing summary "
-        f"(<= {SUMMARY_MAX_CHARS} chars). Writes a close post that pushes like decided.",
+        f"(<= {SUMMARY_MAX_CHARS} chars). Writes a close post that pushes like decided. "
+        "report_to_parent=true on a sub-board also posts the summary as a FINAL report on "
+        "the parent (what_changed/refs go on it; urgent push, succinct line) in the same "
+        "transaction. Closing a board with open sub-boards fails with open_sub_boards "
+        "unless cascade=true, which closes each sub (reason 'parent closed: <slug>'). "
+        "Result: the close post {seq, push_to, coalesced_count, coalesced} plus, when "
+        "report_to_parent, parent_report {slug, seq, push_to, coalesced_count, coalesced}, "
+        "and when cascade, cascaded [{slug, seq, push_to, coalesced_count, coalesced}]. "
+        "Send every push_to list (close, parent_report, each cascaded) then board_mark_pushed "
+        "per seq. Closing a sub-board leaves the parent open.",
         {
             **caller,
             "slug": SLUG_SCHEMA,
             "summary": {"type": "string", "maxLength": SUMMARY_MAX_CHARS},
+            "report_to_parent": {"type": "boolean", "default": False},
+            "what_changed": {"type": "string"},
+            "refs": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "type": {
+                            "type": "string",
+                            "enum": ["commit", "pr", "path", "url", "board"],
+                        },
+                        "value": {"type": "string"},
+                    },
+                    "required": ["type", "value"],
+                },
+            },
+            "cascade": {"type": "boolean", "default": False},
         },
         ["caller", "slug", "summary"],
         [{"caller": _CALLER_EX, "slug": "hb-compat-event-api", "summary": "Envelope v2 agreed"}],

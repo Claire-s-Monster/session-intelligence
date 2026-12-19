@@ -601,8 +601,14 @@ class SQLiteBackend(BaseDatabaseBackend):
             ("board_pushes", "origin_member_id", "INTEGER", None),
             ("board_members", "last_push_id", "INTEGER", None),
             ("board_sessions", "name_seen_at", "TEXT", _backfill_name_seen_at),
+            ("board_boards", "parent_board_id", "INTEGER", None),
         ):
             await self._add_column_serialised(_table, _col, _type, _backfill)
+        conn = self._ensure_connected()
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_board_boards_parent ON board_boards(parent_board_id)"
+        )
+        await conn.commit()
         await self._normalise_board_session_times()
 
         if db_path != ":memory:":

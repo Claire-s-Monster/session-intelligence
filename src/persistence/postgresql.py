@@ -160,6 +160,10 @@ _MIGRATIONS = (
     # resolution never falls back to last_seen_at, so later heartbeats cannot
     # revive an expired claim.
     _BOARD_NAME_SEEN_MIGRATION,
+    # Sub-boards: one level, no FK. The index lives here only, after the column
+    # exists on databases that predate it.
+    "ALTER TABLE board_boards ADD COLUMN IF NOT EXISTS parent_board_id BIGINT",
+    "CREATE INDEX IF NOT EXISTS idx_board_boards_parent ON board_boards(parent_board_id)",
 )
 
 

@@ -34,7 +34,8 @@ _DDL_TEMPLATE: tuple[str, ...] = (
     "created_by_uuid TEXT NOT NULL, "
     "created_at {TS} NOT NULL, "
     "closed_at {TS}, "
-    "close_reason TEXT)",
+    "close_reason TEXT, "
+    "parent_board_id BIGINT)",
     "CREATE TABLE IF NOT EXISTS board_members ("
     "id {PK}, "
     "board_id BIGINT NOT NULL, "

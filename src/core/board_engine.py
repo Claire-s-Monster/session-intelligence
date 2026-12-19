@@ -140,6 +140,14 @@ def _owner_gone_reason(
     return ""
 
 
+_READ_POSTS_SELECT = (
+    "SELECT p.seq, p.kind, p.summary, p.what_changed, p.needs_user, p.refs, "
+    "p.to_addresses, p.created_at, "
+    "COALESCE(s.session_name, SUBSTR(p.author_uuid, 1, 8)) AS author "
+    "FROM board_posts p LEFT JOIN board_sessions s ON s.session_uuid = p.author_uuid "
+    "WHERE p.board_id = ? AND "
+)
+
 _DIGEST_SQL = (
     "SELECT m.id AS member_id, m.role, m.invite_mode, m.last_read_seq, "
     "b.id AS board_id, b.slug, b.status AS board_status, b.owner_uuid, "
@@ -231,6 +239,15 @@ def _to_addresses(kind: str, raw: Any) -> list[BoardAddress] | None:
     if len(raw) > MAX_TO_ADDRESSES:
         raise BoardError("invalid_params", f"to may name at most {MAX_TO_ADDRESSES} sessions")
     return _addresses(raw)
+
+
+# Idempotency keys the engine writes for reports start with this control char;
+# board_post rejects caller keys that do, so a report never replays a post.
+_INTERNAL_KEY = "\x1f"
+
+
+def _report_key(sub_id: int, key: str | None) -> str | None:
+    return None if key is None else f"{_INTERNAL_KEY}report:{sub_id}:{key}"
 
 
 def _refs(raw: Any) -> list[dict[str, Any]]:
@@ -660,6 +677,8 @@ class BoardEngine:
         now: datetime,
         invite_member_ids: list[int] | None = None,
         to: list[dict[str, Any]] | None = None,
+        silent: bool = False,
+        urgent: bool = False,
     ) -> PostResult:
         """Insert a post and apply the push transition table in the same tx.
 
@@ -693,10 +712,17 @@ class BoardEngine:
         queued: list[CoalescedMember] = []
         cutoff = now - PUSH_THROTTLE
         addressed_ids = {a["member_id"] for a in (to or [])}
-        for member in await self._eligible(tx, board, kind, author_uuid, invite_member_ids or []):
+        receivers = (
+            []
+            if silent
+            else await self._eligible(tx, board, kind, author_uuid, invite_member_ids or [])
+        )
+        for member in receivers:
             last = as_datetime(member["last_pushed_at"])
-            urgent = kind in URGENT_KINDS or kind == "invite" or member["id"] in addressed_ids
-            if not urgent and last is not None and last > cutoff:
+            immediate = (
+                urgent or kind in URGENT_KINDS or kind == "invite" or member["id"] in addressed_ids
+            )
+            if not immediate and last is not None and last > cutoff:
                 queued.append(
                     CoalescedMember(
                         address=_address(member["name"], member["ref"]),
@@ -918,10 +944,13 @@ class BoardEngine:
         contract: str,
         invitees: list[dict[str, Any]] | None = None,
         mode: str = "now",
+        parent: str | None = None,
     ) -> dict[str, Any]:
         c = _caller(caller)
         if not slug.strip() or not title.strip():
             raise BoardError("invalid_params", "slug and title are required")
+        if parent is not None and parent == slug:
+            raise BoardError("invalid_params", "a board cannot be its own parent")
         if (err := over_length_error("contract", contract)) is not None:
             return err
         if not contract.strip():
@@ -932,11 +961,23 @@ class BoardEngine:
         now = self.now()
         async with self._session(c, now) as tx:
             await tx.lock_names([a.name for a in addrs])  # see board_register
+            parent_id = None
+            if parent is not None:
+                parent_board = await self._board(tx, parent, lock=True)
+                self._open(parent_board)
+                await self._active_member(tx, parent_board, c.session_uuid)
+                if parent_board["parent_board_id"] is not None:
+                    raise BoardError(
+                        "invalid_params",
+                        f"'{parent}' is itself a sub-board; sub-boards nest one level only",
+                    )
+                parent_id = int(parent_board["id"])
             if await tx.fetchrow("SELECT id FROM board_boards WHERE slug = ?", slug):
                 raise BoardError("slug_taken", f"a board with slug '{slug}' already exists")
             created = await tx.fetch(
                 "INSERT INTO board_boards (slug, title, contract, owner_uuid, status, "
-                "created_by_uuid, created_at) VALUES (?, ?, ?, ?, 'open', ?, ?) "
+                "created_by_uuid, created_at, parent_board_id) "
+                "VALUES (?, ?, ?, ?, 'open', ?, ?, ?) "
                 "ON CONFLICT (slug) DO NOTHING RETURNING id",
                 slug,
                 title,
@@ -944,6 +985,7 @@ class BoardEngine:
                 c.session_uuid,
                 c.session_uuid,
                 now,
+                parent_id,
             )
             if not created:  # lost a concurrent open on the same slug
                 raise BoardError("slug_taken", f"a board with slug '{slug}' already exists")
@@ -1327,9 +1369,19 @@ class BoardEngine:
         return row
 
     async def _read(
-        self, tx: BoardTx, board: dict[str, Any], member_id: int, limit: int, uuid: str
+        self,
+        tx: BoardTx,
+        board: dict[str, Any],
+        member_id: int,
+        limit: int,
+        uuid: str,
+        before_seq: int | None = None,
     ) -> dict[str, Any]:
         """Posts after the member's cursor; advances it monotonically.
+
+        At cursor 0 a board with a brief/report anchor starts at the newest one
+        (earlier_before_seq says older posts were skipped). before_seq instead
+        pages backwards (oldest-first within the page) and leaves the cursor alone.
 
         The cursor update is bound to `uuid`: on PG a read by an old uuid that
         waited on a concurrent rebind (board_join) re-checks the row, finds it
@@ -1342,19 +1394,47 @@ class BoardEngine:
         )
         cursor = int(member["last_read_seq"]) if member else 0
         limit = max(1, min(int(limit), READ_LIMIT_MAX))
-        rows = await tx.fetch(
-            "SELECT p.seq, p.kind, p.summary, p.what_changed, p.needs_user, p.refs, "
-            "p.to_addresses, p.created_at, "
-            "COALESCE(s.session_name, SUBSTR(p.author_uuid, 1, 8)) AS author "
-            "FROM board_posts p LEFT JOIN board_sessions s ON s.session_uuid = p.author_uuid "
-            "WHERE p.board_id = ? AND p.seq > ? ORDER BY p.seq LIMIT ?",
-            board["id"],
-            cursor,
-            limit + 1,
-        )
-        more = len(rows) > limit
-        rows = rows[:limit]
-        if rows:
+        earlier: int | None = None
+        if before_seq is not None:
+            rows = list(
+                reversed(
+                    await tx.fetch(
+                        _READ_POSTS_SELECT + "p.seq < ? ORDER BY p.seq DESC LIMIT ?",
+                        board["id"],
+                        before_seq,
+                        limit + 1,
+                    )
+                )
+            )
+            if len(rows) > limit:
+                rows = rows[1:]
+                earlier = int(rows[0]["seq"])
+            more = False
+        else:
+            floor, anchored = cursor, False
+            if cursor == 0:
+                anchor = await tx.fetchrow(
+                    "SELECT MAX(seq) AS seq FROM board_posts "
+                    "WHERE board_id = ? AND kind IN ('brief', 'report')",
+                    board["id"],
+                )
+                if anchor and anchor["seq"] is not None:
+                    floor, anchored = int(anchor["seq"]) - 1, True
+            rows = await tx.fetch(
+                _READ_POSTS_SELECT + "p.seq > ? ORDER BY p.seq LIMIT ?",
+                board["id"],
+                floor,
+                limit + 1,
+            )
+            more = len(rows) > limit
+            rows = rows[:limit]
+            if anchored and await tx.fetchrow(
+                "SELECT seq FROM board_posts WHERE board_id = ? AND seq <= ? LIMIT 1",
+                board["id"],
+                floor,
+            ):
+                earlier = floor + 1
+        if rows and before_seq is None:
             await tx.execute(
                 "UPDATE board_members SET last_read_seq = ? "
                 "WHERE id = ? AND session_uuid = ? AND last_read_seq < ?",
@@ -1379,13 +1459,38 @@ class BoardEngine:
         ]
         owner = await self._name_of(tx, board["owner_uuid"])
         return ReadResult(
-            slug=board["slug"], contract=board["contract"], owner=owner, posts=posts, more=more
+            slug=board["slug"],
+            contract=board["contract"],
+            owner=owner,
+            posts=posts,
+            more=more,
+            earlier_before_seq=earlier,
+            sub_boards=await self._open_sub_boards(tx, board["id"]),
         ).model_dump()
+
+    async def _open_sub_boards(self, tx: BoardTx, board_id: int) -> list[dict[str, Any]]:
+        rows = await tx.fetch(
+            "SELECT b.slug, b.title, b.owner_uuid, "
+            "(SELECT s.session_name FROM board_sessions s WHERE s.session_uuid = b.owner_uuid) "
+            "AS owner_name FROM board_boards b "
+            "WHERE b.parent_board_id = ? AND b.status = 'open' ORDER BY b.id",
+            board_id,
+        )
+        return [
+            {
+                "slug": r["slug"],
+                "title": r["title"],
+                "owner": r["owner_name"] or _short(r["owner_uuid"]),
+            }
+            for r in rows
+        ]
 
     @_guard
     async def board_read(
-        self, caller: dict[str, Any], slug: str, limit: int = 20
+        self, caller: dict[str, Any], slug: str, limit: int = 20, before_seq: int | None = None
     ) -> dict[str, Any]:
+        if before_seq is not None and (type(before_seq) is not int or before_seq < 1):
+            raise BoardError("invalid_params", "before_seq must be a positive integer")
         c = _caller(caller)
         now = self.now()
         async with self._session(c, now) as tx:
@@ -1395,7 +1500,7 @@ class BoardEngine:
             member = await self._member(tx, board["id"], c.session_uuid, lock=True)
             if member is None or member["role"] not in ("owner", "member"):
                 raise BoardError("not_member", f"not a member of board '{slug}'")
-            result = await self._read(tx, board, member["id"], limit, c.session_uuid)
+            result = await self._read(tx, board, member["id"], limit, c.session_uuid, before_seq)
         return result | {"status": "success"}
 
     @_guard
@@ -1499,10 +1604,25 @@ class BoardEngine:
             raise BoardError("invalid_params", "summary is required")
         if (err := over_length_error("summary", summary)) is not None:
             return err
+        if idempotency_key is not None and idempotency_key.startswith(_INTERNAL_KEY):
+            raise BoardError("invalid_params", "idempotency_key uses a reserved prefix")
         ref_list = _refs(refs)
         to_addrs = _to_addresses(kind, to)
         now = self.now()
         async with self._session(c, now) as tx:
+            if kind == "report":
+                result = await self._report(
+                    tx,
+                    c,
+                    slug,
+                    summary=summary,
+                    what_changed=what_changed,
+                    needs_user=bool(needs_user),
+                    refs=ref_list,
+                    idempotency_key=idempotency_key,
+                    now=now,
+                )
+                return result.model_dump() | {"status": "success"}
             board = await self._board(tx, slug, lock=True)
             if idempotency_key is not None:
                 # A retry returns the original before anything is re-validated or
@@ -1525,8 +1645,8 @@ class BoardEngine:
                     return out
             await self._active_member(tx, board, c.session_uuid)
             self._open(board)
-            if kind == "decided" and board["owner_uuid"] != c.session_uuid:
-                raise BoardError("not_owner", "only the board owner may post 'decided'")
+            if kind in ("decided", "brief") and board["owner_uuid"] != c.session_uuid:
+                raise BoardError("not_owner", f"only the board owner may post '{kind}'")
             resolved_to = None
             if to_addrs is not None:
                 resolved_to = await self._resolve_to(tx, board, c, to_addrs, now)
@@ -1544,6 +1664,122 @@ class BoardEngine:
                 to=resolved_to,
             )
         return result.model_dump() | {"status": "success"}
+
+    async def _report_boards(self, tx: BoardTx, slug: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        """(sub-board, parent) rows, both locked on PG in ascending id order."""
+        sub = await self._board(tx, slug)
+        parent_id = sub["parent_board_id"]
+        if parent_id is None:
+            raise BoardError("invalid_params", f"board '{slug}' has no parent to report to")
+        await self._lock_boards(tx, [parent_id, sub["id"]])
+        sub = await self._board(tx, slug)
+        parent = await tx.fetchrow("SELECT * FROM board_boards WHERE id = ?", parent_id)
+        if parent is None:  # pragma: no cover - no FK, so a deleted parent is possible in theory
+            raise BoardError("unknown_board", f"parent of '{slug}' no longer exists")
+        return sub, parent
+
+    async def _check_report(
+        self, tx: BoardTx, caller: BoardCaller, sub: dict[str, Any], parent: dict[str, Any]
+    ) -> None:
+        await self._active_member(tx, sub, caller.session_uuid)
+        if sub["owner_uuid"] != caller.session_uuid:
+            raise BoardError("not_owner", "only the sub-board owner may report to the parent")
+        self._open(sub)
+        self._open(parent)
+        await self._active_member(tx, parent, caller.session_uuid)
+
+    async def _write_report(
+        self,
+        tx: BoardTx,
+        caller: BoardCaller,
+        sub: dict[str, Any],
+        parent: dict[str, Any],
+        *,
+        summary: str,
+        what_changed: str | None,
+        needs_user: bool,
+        refs: list[dict[str, Any]],
+        idempotency_key: str | None,
+        now: datetime,
+        final: bool = False,
+    ) -> PostResult:
+        """One report on the parent (the push), plus a silent anchor copy on the sub-board."""
+        parent_key = _report_key(sub["id"], idempotency_key)
+        result = await self._insert_post(
+            tx,
+            parent,
+            author_uuid=caller.session_uuid,
+            kind="report",
+            summary=summary,
+            what_changed=what_changed,
+            needs_user=needs_user,
+            refs=[*refs, {"type": "board", "value": sub["slug"]}],
+            idempotency_key=parent_key,
+            now=now,
+            urgent=final,
+        )
+        if not result.replayed:
+            await self._insert_post(
+                tx,
+                sub,
+                author_uuid=caller.session_uuid,
+                kind="report",
+                summary=summary,
+                what_changed=what_changed,
+                needs_user=False,
+                refs=refs,
+                idempotency_key=(
+                    None if idempotency_key is None else f"{_INTERNAL_KEY}anchor:{idempotency_key}"
+                ),
+                now=now,
+                silent=True,
+            )
+        return result
+
+    async def _report(
+        self,
+        tx: BoardTx,
+        caller: BoardCaller,
+        slug: str,
+        *,
+        summary: str,
+        what_changed: str | None,
+        needs_user: bool,
+        refs: list[dict[str, Any]],
+        idempotency_key: str | None,
+        now: datetime,
+    ) -> PostResult:
+        """board_post kind=report on a sub-board slug (see _write_report)."""
+        sub, parent = await self._report_boards(tx, slug)
+        parent_key = _report_key(sub["id"], idempotency_key)
+        if parent_key is not None:
+            prior = await tx.fetchrow(
+                "SELECT seq FROM board_posts WHERE board_id = ? AND author_uuid = ? "
+                "AND idempotency_key = ?",
+                parent["id"],
+                caller.session_uuid,
+                parent_key,
+            )
+            if prior is not None:
+                still = await self._member(tx, parent["id"], caller.session_uuid)
+                if still is None or still["role"] not in ("owner", "member"):
+                    # A former parent member gets the original seq only: no
+                    # deliveries claimed, no recipient names.
+                    return PostResult(seq=int(prior["seq"]), replayed=True)
+                return await self._replay(tx, parent, caller.session_uuid, parent_key, now)
+        await self._check_report(tx, caller, sub, parent)
+        return await self._write_report(
+            tx,
+            caller,
+            sub,
+            parent,
+            summary=summary,
+            what_changed=what_changed,
+            needs_user=needs_user,
+            refs=refs,
+            idempotency_key=idempotency_key,
+            now=now,
+        )
 
     async def _member_by_address(
         self, tx: BoardTx, board: dict[str, Any], addr: BoardAddress, now: datetime
@@ -1959,7 +2195,11 @@ class BoardEngine:
                 "(SELECT COUNT(*) FROM board_posts p WHERE p.board_id = b.id "
                 "AND p.seq > COALESCE(m.last_read_seq, 0) AND p.author_uuid <> ?) AS unread, "
                 "(SELECT MAX(p.created_at) FROM board_posts p WHERE p.board_id = b.id) "
-                "AS last_post_at "
+                "AS last_post_at, "
+                "(SELECT pb.slug FROM board_boards pb WHERE pb.id = b.parent_board_id) "
+                "AS parent_slug, "
+                "(SELECT COUNT(*) FROM board_boards cb WHERE cb.parent_board_id = b.id "
+                "AND cb.status = 'open') AS open_subs "
                 "FROM board_boards b LEFT JOIN board_members m "
                 "ON m.board_id = b.id AND m.session_uuid = ? "
                 + ("WHERE m.id IS NOT NULL " if mine else "")
@@ -1978,6 +2218,8 @@ class BoardEngine:
                 "my_role": r["my_role"],
                 "unread": int(r["unread"]) if r["my_role"] in ("owner", "member") else 0,
                 "last_post_at": as_iso(r["last_post_at"]),
+                "parent": r["parent_slug"],
+                "open_sub_boards": int(r["open_subs"]),
             }
             for r in rows
         ]
@@ -2090,40 +2332,115 @@ class BoardEngine:
         }
 
     @_guard
-    async def board_close(self, caller: dict[str, Any], slug: str, summary: str) -> dict[str, Any]:
+    async def board_close(
+        self,
+        caller: dict[str, Any],
+        slug: str,
+        summary: str,
+        report_to_parent: bool = False,
+        what_changed: str | None = None,
+        refs: list[dict[str, Any]] | None = None,
+        cascade: bool = False,
+    ) -> dict[str, Any]:
         c = _caller(caller)
         summary = summary.strip()
         if not summary:
             raise BoardError("invalid_params", "a closing summary is required")
         if (err := over_length_error("summary", summary)) is not None:
             return err
+        ref_list = _refs(refs)
         now = self.now()
         async with self._session(c, now) as tx:
-            board = await self._board(tx, slug, lock=True)
+            board = await self._board(tx, slug)
+            parent_id = board["parent_board_id"]
+            if report_to_parent and parent_id is None:
+                raise BoardError("invalid_params", f"board '{slug}' has no parent to report to")
+            subs = await self._open_sub_rows(tx, board["id"])
+            wanted = [board["id"], *(s["id"] for s in subs)]
+            await self._lock_boards(tx, wanted + ([parent_id] if report_to_parent else []))
+            board = await self._board(tx, slug)
             self._open(board)
             await self._active_member(tx, board, c.session_uuid)
             if board["owner_uuid"] != c.session_uuid:
                 raise BoardError("not_owner", "only the board owner may close it")
-            post = await self._insert_post(
-                tx,
-                board,
-                author_uuid=c.session_uuid,
-                kind="close",
-                summary=summary,
-                what_changed=None,
-                needs_user=False,
-                refs=[],
-                idempotency_key=None,
-                now=now,
-            )
-            await tx.execute(
-                "UPDATE board_boards SET status = 'closed', closed_at = ?, close_reason = ? "
-                "WHERE id = ?",
-                now,
-                summary,
-                board["id"],
-            )
-        return post.model_dump() | {"status": "success"}
+            # Re-read under the lock: a sub-board opened meanwhile must be seen.
+            subs = await self._open_sub_rows(tx, board["id"])
+            fresh = {s["id"] for s in subs} - set(wanted)
+            if fresh:
+                # Opened after the first read: lock it, then re-read so a sub
+                # its owner closed meanwhile is not closed (and pushed) twice.
+                await self._lock_boards(tx, fresh)
+                subs = await self._open_sub_rows(tx, board["id"])
+            if subs and not cascade:
+                raise BoardError(
+                    "open_sub_boards",
+                    f"board '{slug}' has open sub-boards; close them or pass cascade=true",
+                    sub_boards=[s["slug"] for s in subs],
+                )
+            report: dict[str, Any] | None = None
+            if report_to_parent:
+                parent = await tx.fetchrow("SELECT * FROM board_boards WHERE id = ?", parent_id)
+                if parent is None:  # pragma: no cover - no FK
+                    raise BoardError("unknown_board", f"parent of '{slug}' no longer exists")
+                await self._check_report(tx, c, board, parent)
+                written = await self._write_report(
+                    tx,
+                    c,
+                    board,
+                    parent,
+                    summary=summary,
+                    what_changed=what_changed,
+                    needs_user=False,
+                    refs=ref_list,
+                    idempotency_key=None,
+                    now=now,
+                    final=True,
+                )
+                report = written.model_dump() | {"slug": parent["slug"]}
+            cascaded = [await self._close_sub(tx, c, sub, slug, now) for sub in subs]
+            post = await self._close_board(tx, c, board, summary, now)
+        out = post.model_dump() | {"status": "success"}
+        if report is not None:
+            out["parent_report"] = report
+        if cascade:
+            out["cascaded"] = cascaded
+        return out
+
+    async def _open_sub_rows(self, tx: BoardTx, board_id: int) -> list[dict[str, Any]]:
+        return await tx.fetch(
+            "SELECT * FROM board_boards WHERE parent_board_id = ? AND status = 'open' ORDER BY id",
+            board_id,
+        )
+
+    async def _close_board(
+        self, tx: BoardTx, caller: BoardCaller, board: dict[str, Any], reason: str, now: datetime
+    ) -> PostResult:
+        post = await self._insert_post(
+            tx,
+            board,
+            author_uuid=caller.session_uuid,
+            kind="close",
+            summary=reason,
+            what_changed=None,
+            needs_user=False,
+            refs=[],
+            idempotency_key=None,
+            now=now,
+        )
+        await tx.execute(
+            "UPDATE board_boards SET status = 'closed', closed_at = ?, close_reason = ? "
+            "WHERE id = ?",
+            now,
+            reason,
+            board["id"],
+        )
+        return post
+
+    async def _close_sub(
+        self, tx: BoardTx, caller: BoardCaller, sub: dict[str, Any], parent_slug: str, now: datetime
+    ) -> dict[str, Any]:
+        post = await self._close_board(tx, caller, sub, f"parent closed: {parent_slug}", now)
+        return post.model_dump() | {"slug": sub["slug"]}
 
     @_guard
     async def board_status(self) -> dict[str, Any]:
@@ -2133,9 +2450,17 @@ class BoardEngine:
             boards = await tx.fetch(
                 "SELECT b.id, b.slug, b.title, b.contract, "
                 "(SELECT s.session_name FROM board_sessions s WHERE s.session_uuid = b.owner_uuid) "
-                "AS owner_name, b.owner_uuid FROM board_boards b WHERE b.status = 'open' "
+                "AS owner_name, b.owner_uuid, "
+                "(SELECT pb.slug FROM board_boards pb WHERE pb.id = b.parent_board_id) "
+                "AS parent_slug FROM board_boards b WHERE b.status = 'open' "
                 "ORDER BY b.id LIMIT ?",
                 STATUS_LIMIT,
+            )
+            subs = await tx.fetch(
+                "SELECT c.parent_board_id, c.slug, c.title, c.owner_uuid, "
+                "(SELECT s.session_name FROM board_sessions s WHERE s.session_uuid = c.owner_uuid) "
+                "AS owner_name FROM board_boards c "
+                "WHERE c.status = 'open' AND c.parent_board_id IS NOT NULL ORDER BY c.id"
             )
             members = await tx.fetch(
                 f"SELECT m.id, m.board_id, m.role, {_MEMBER_NAME} AS name, "
@@ -2201,6 +2526,15 @@ class BoardEngine:
                     "unread": int(m["unread"]) if m["role"] in ("owner", "member") else 0,
                 }
             )
+        subs_of: dict[int, list[dict[str, Any]]] = {}
+        for sub in subs:
+            subs_of.setdefault(sub["parent_board_id"], []).append(
+                {
+                    "slug": sub["slug"],
+                    "title": sub["title"],
+                    "owner": sub["owner_name"] or _short(sub["owner_uuid"]),
+                }
+            )
         return {
             "status": "success",
             "boards": [
@@ -2209,6 +2543,8 @@ class BoardEngine:
                     "title": b["title"],
                     "contract": b["contract"],
                     "owner": b["owner_name"] or _short(b["owner_uuid"]),
+                    "parent": b["parent_slug"],
+                    "sub_boards": subs_of.get(b["id"], []),
                     "members": by_board.get(b["id"], []),
                 }
                 for b in boards

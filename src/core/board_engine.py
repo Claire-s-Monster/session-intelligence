@@ -241,6 +241,15 @@ def _to_addresses(kind: str, raw: Any) -> list[BoardAddress] | None:
     return _addresses(raw)
 
 
+# Idempotency keys the engine writes for reports start with this control char;
+# board_post rejects caller keys that do, so a report never replays a post.
+_INTERNAL_KEY = "\x1f"
+
+
+def _report_key(sub_id: int, key: str | None) -> str | None:
+    return None if key is None else f"{_INTERNAL_KEY}report:{sub_id}:{key}"
+
+
 def _refs(raw: Any) -> list[dict[str, Any]]:
     if raw is None:
         return []
@@ -1595,6 +1604,8 @@ class BoardEngine:
             raise BoardError("invalid_params", "summary is required")
         if (err := over_length_error("summary", summary)) is not None:
             return err
+        if idempotency_key is not None and idempotency_key.startswith(_INTERNAL_KEY):
+            raise BoardError("invalid_params", "idempotency_key uses a reserved prefix")
         ref_list = _refs(refs)
         to_addrs = _to_addresses(kind, to)
         now = self.now()
@@ -1693,7 +1704,7 @@ class BoardEngine:
         final: bool = False,
     ) -> PostResult:
         """One report on the parent (the push), plus a silent anchor copy on the sub-board."""
-        parent_key = f"report:{sub['id']}:{idempotency_key}" if idempotency_key else None
+        parent_key = _report_key(sub["id"], idempotency_key)
         result = await self._insert_post(
             tx,
             parent,
@@ -1717,7 +1728,9 @@ class BoardEngine:
                 what_changed=what_changed,
                 needs_user=False,
                 refs=refs,
-                idempotency_key=idempotency_key,
+                idempotency_key=(
+                    None if idempotency_key is None else f"{_INTERNAL_KEY}anchor:{idempotency_key}"
+                ),
                 now=now,
                 silent=True,
             )
@@ -1738,8 +1751,8 @@ class BoardEngine:
     ) -> PostResult:
         """board_post kind=report on a sub-board slug (see _write_report)."""
         sub, parent = await self._report_boards(tx, slug)
-        if idempotency_key:
-            parent_key = f"report:{sub['id']}:{idempotency_key}"
+        parent_key = _report_key(sub["id"], idempotency_key)
+        if parent_key is not None:
             prior = await tx.fetchrow(
                 "SELECT seq FROM board_posts WHERE board_id = ? AND author_uuid = ? "
                 "AND idempotency_key = ?",
@@ -1748,11 +1761,12 @@ class BoardEngine:
                 parent_key,
             )
             if prior is not None:
-                replay = await self._replay(tx, parent, caller.session_uuid, parent_key, now)
                 still = await self._member(tx, parent["id"], caller.session_uuid)
                 if still is None or still["role"] not in ("owner", "member"):
-                    replay.coalesced = []
-                return replay
+                    # A former parent member gets the original seq only: no
+                    # deliveries claimed, no recipient names.
+                    return PostResult(seq=int(prior["seq"]), replayed=True)
+                return await self._replay(tx, parent, caller.session_uuid, parent_key, now)
         await self._check_report(tx, caller, sub, parent)
         return await self._write_report(
             tx,
@@ -2351,6 +2365,12 @@ class BoardEngine:
                 raise BoardError("not_owner", "only the board owner may close it")
             # Re-read under the lock: a sub-board opened meanwhile must be seen.
             subs = await self._open_sub_rows(tx, board["id"])
+            fresh = {s["id"] for s in subs} - set(wanted)
+            if fresh:
+                # Opened after the first read: lock it, then re-read so a sub
+                # its owner closed meanwhile is not closed (and pushed) twice.
+                await self._lock_boards(tx, fresh)
+                subs = await self._open_sub_rows(tx, board["id"])
             if subs and not cascade:
                 raise BoardError(
                     "open_sub_boards",

@@ -57,14 +57,16 @@ async def test_open_parent_unknown_closed_nonmember_depth_self(board):
 
 
 async def test_sub_board_does_not_invite_parent_members(board, db):
-    await setup(board)
-    members = await rows(
-        db,
+    owner, (m0, m1) = await team(board)
+    assert (await open_sub(board, m0))["status"] == "success"
+    sql = (
         "SELECT m.role FROM board_members m JOIN board_boards b ON b.id = m.board_id "
-        "WHERE b.slug = ? ORDER BY m.id",
-        SUB,
+        "WHERE b.slug = ? ORDER BY m.id"
     )
-    assert [m["role"] for m in members] == ["owner", "member"]  # member1 joined by itself
+    # checked before anyone joins: parent members are not auto-invited
+    assert [m["role"] for m in await rows(db, sql, SUB)] == ["owner"]
+    assert (await board.board_join(caller=m1, slug=SUB))["status"] == "success"
+    assert [m["role"] for m in await rows(db, sql, SUB)] == ["owner", "member"]
 
 
 # ------------------------------------------------------------------ report
@@ -134,6 +136,38 @@ async def test_brief_is_owner_only_and_never_pushes(board, db):
     assert out["status"] == "success"
     assert out["push_to"] == []
     assert await push_states(db, out["seq"]) == []
+    stored = await rows(db, "SELECT kind, summary FROM board_posts WHERE seq = ?", out["seq"])
+    assert [(r["kind"], r["summary"]) for r in stored] == [("brief", "b")]
+
+
+async def test_report_key_does_not_collide_with_ordinary_posts(board, db):
+    owner, m0, m1 = await setup(board)
+    # empty-string key is a real key: the retry replays
+    first = await report(board, m0, idempotency_key="")
+    retry = await report(board, m0, idempotency_key="")
+    assert retry["replayed"] is True and retry["seq"] == first["seq"]
+    # an ordinary post can neither use the reserved prefix nor be replayed by a report
+    bad = await post(board, m0, slug=SUB, kind="update", summary="u", idempotency_key="\x1fx")
+    assert bad["code"] == "invalid_params"
+    await post(board, m0, slug=SUB, kind="update", summary="u", idempotency_key="k9")
+    rep = await report(board, m0, summary="r", idempotency_key="k9")
+    assert rep.get("replayed") is not True
+    anchors = await rows(
+        db,
+        "SELECT COUNT(*) AS n FROM board_posts p JOIN board_boards b ON b.id = p.board_id "
+        "WHERE b.slug = ? AND p.kind = 'report'",
+        SUB,
+    )
+    assert anchors[0]["n"] == 2
+
+
+async def test_report_replay_by_former_parent_member_hands_out_nothing(board):
+    owner, m0, m1 = await setup(board)
+    first = await report(board, m0, idempotency_key="k1")
+    assert (await board.board_leave(caller=m0, slug="hb-api"))["status"] == "success"
+    retry = await report(board, m0, idempotency_key="k1")
+    assert retry["seq"] == first["seq"]
+    assert retry["push_to"] == [] and retry["coalesced"] == []
 
 
 # ------------------------------------------------------------------ anchored read

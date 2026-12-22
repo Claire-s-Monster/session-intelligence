@@ -611,6 +611,10 @@ class SessionResult(BaseModel):
     parent_project_name: str | None = None
     moved_from: dict[str, str | None] | None = None
     moved_counts: dict[str, int] | None = None
+    # Issue #284: the session this one replaced and how it started (null if none);
+    # set on every lifecycle result that carries a session.
+    previous_session_id: str | None = None
+    start_source: str | None = None
 
     @computed_field  # type: ignore[prop-decorator]
     @property

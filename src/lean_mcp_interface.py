@@ -163,6 +163,24 @@ class LeanMCPInterface:
                             "project_name is ignored with a project_name_ignored warning."
                         ),
                     },
+                    "previous_session_id": {
+                        "type": "string",
+                        "description": (
+                            "For create (new or adopt): the session this one replaced "
+                            "after /clear, /compact or /resume. Stored as "
+                            "metadata.parent_session (first link wins; the predecessor "
+                            "is not modified). Rejections arrive in `warnings`: "
+                            "previous_session_conflict/_self/_unknown."
+                        ),
+                    },
+                    "start_source": {
+                        "type": "string",
+                        "enum": ["startup", "clear", "compact", "resume"],
+                        "description": (
+                            "For create: how the session started; stored in "
+                            "metadata.custom_attributes.start_source."
+                        ),
+                    },
                     "include_details": {
                         "type": "boolean",
                         "default": False,

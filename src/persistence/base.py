@@ -221,6 +221,13 @@ class DatabaseBackend(Protocol):
         """Get a session by ID."""
         ...
 
+    async def list_successor_session_ids(self, session_id: str, limit: int = 20) -> list[str]:
+        """IDs of sessions whose metadata.parent_session is ``session_id`` (issue #284).
+
+        Newest first (started_at DESC, id DESC), at most ``limit``.
+        """
+        ...
+
     async def heal_session_project(
         self,
         session_id: str,

@@ -164,6 +164,8 @@ _MIGRATIONS = (
     # exists on databases that predate it.
     "ALTER TABLE board_boards ADD COLUMN IF NOT EXISTS parent_board_id BIGINT",
     "CREATE INDEX IF NOT EXISTS idx_board_boards_parent ON board_boards(parent_board_id)",
+    # Caller identity (#280): sha256 hex of the per-session secret.
+    "ALTER TABLE board_sessions ADD COLUMN IF NOT EXISTS secret_hash TEXT",
 )
 
 

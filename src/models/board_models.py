@@ -29,6 +29,9 @@ class BoardCaller(BaseModel):
     session_name: str = Field(min_length=1)
     session_ref: str | None = None
     project_path: str | None = None
+    secret: str | None = Field(default=None, repr=False)
+    previous_session_uuid: str | None = None
+    previous_secret: str | None = Field(default=None, repr=False)
 
 
 class BoardAddress(BaseModel):

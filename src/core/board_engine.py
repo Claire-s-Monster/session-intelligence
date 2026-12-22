@@ -17,8 +17,12 @@ left in place.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import logging
+import os
+import secrets
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -220,6 +224,21 @@ def _caller(raw: Any) -> BoardCaller:
         return BoardCaller.model_validate(raw)
     except ValidationError as exc:
         raise BoardError("invalid_caller", f"invalid caller: {exc.errors()[0]['msg']}") from exc
+
+
+def _hash_secret(secret: str) -> str:
+    return hashlib.sha256(secret.encode()).hexdigest()
+
+
+def _secret_matches(stored: str | None, presented: str | None) -> bool:
+    if not stored or not presented:
+        return False
+    return hmac.compare_digest(stored.encode(), _hash_secret(presented).encode())
+
+
+def _secret_required() -> bool:
+    """BOARD_REQUIRE_SECRET truthy: rows without a secret hash are refused too."""
+    return os.environ.get("BOARD_REQUIRE_SECRET", "").strip().lower() in ("1", "true", "yes")
 
 
 def _addresses(raw: Any) -> list[BoardAddress]:
@@ -456,8 +475,150 @@ class BoardEngine:
             await self._sweep(sweep_tx, now)
         async with self._tx() as tx:
             if caller is not None:
+                await self._authed_caller(tx, caller)
                 await self._touch(tx, caller, now)
             yield tx
+
+    async def _verify_secret(
+        self, tx: BoardTx, uuid: str, secret: str | None, *, minting: bool = False
+    ) -> None:
+        """Raise unless `secret` proves the caller owns `uuid` (see _authed_caller)."""
+        row = await tx.fetchrow(
+            "SELECT secret_hash FROM board_sessions WHERE session_uuid = ?", uuid
+        )
+        stored = row["secret_hash"] if row else None
+        if stored:
+            if not _secret_matches(stored, secret):
+                raise BoardError("invalid_secret", "invalid or missing session secret")
+        elif _secret_required() and not minting:
+            raise BoardError("secret_required", "this server requires a session secret")
+
+    async def _authed_caller(
+        self, tx: BoardTx, caller: BoardCaller, *, minting: bool = False
+    ) -> BoardCaller:
+        """Verify the caller's secret inside the transaction.
+
+        A row with a secret_hash needs the matching secret (also for register,
+        which then never re-mints). A row without one is accepted as before
+        unless BOARD_REQUIRE_SECRET is set; register (minting=True) is exempt
+        from that because it is where the secret is issued.
+        """
+        await self._verify_secret(tx, caller.session_uuid, caller.secret, minting=minting)
+        return caller
+
+    async def admin_reset_secret(self, session_uuid: str) -> dict[str, bool]:
+        """Operator recovery for a lost secret: clear the hash so register mints anew.
+
+        Deliberately NOT a board tool (no registry entry, no _guard): only
+        scripts/board_admin.py calls it.
+        """
+        async with self._tx() as tx:
+            changed = await tx.execute(
+                "UPDATE board_sessions SET secret_hash = NULL WHERE session_uuid = ?",
+                session_uuid,
+            )
+        return {"reset": bool(changed)}
+
+    @staticmethod
+    async def _mint_secret(tx: BoardTx, uuid: str) -> str | None:
+        """Issue a secret if the row has none; None when it already had one.
+
+        The conditional UPDATE is the arbiter: of two concurrent registers only
+        the one that changes a row (secret_hash IS NULL) gets a secret back.
+        """
+        secret = secrets.token_urlsafe(32)
+        changed = await tx.execute(
+            "UPDATE board_sessions SET secret_hash = ? "
+            "WHERE session_uuid = ? AND secret_hash IS NULL",
+            _hash_secret(secret),
+            uuid,
+        )
+        return secret if changed else None
+
+    async def _proof_rebind(self, tx: BoardTx, c: BoardCaller) -> tuple[list[str], list[str]]:
+        """Take over a previous session's rows when its secret is proven.
+
+        Returns (slugs moved, warnings). No previous_* fields: nothing happens.
+        Bad or missing proof: warning only, no move. With proof every board
+        membership, owned board, authored post (owed pushes follow the author)
+        and invite of previous_session_uuid moves to the caller regardless of
+        ref. The old registry row keeps its secret but loses its name claim,
+        so it stops resolving as an address.
+        """
+        old = c.previous_session_uuid
+        if old is None and c.previous_secret is None:
+            return [], []
+        if old == c.session_uuid:
+            return [], []
+        row = None
+        if old is not None:
+            row = await tx.fetchrow(
+                "SELECT secret_hash FROM board_sessions WHERE session_uuid = ?", old
+            )
+        if old is None or row is None or not _secret_matches(row["secret_hash"], c.previous_secret):
+            return [], ["previous_secret_invalid"]
+        member_boards = await tx.fetch(
+            "SELECT board_id FROM board_members WHERE session_uuid = ?", old
+        )
+        owned = await tx.fetch("SELECT id FROM board_boards WHERE owner_uuid = ?", old)
+        await self._lock_boards(
+            tx, [r["board_id"] for r in member_boards] + [r["id"] for r in owned]
+        )
+        moved: list[str] = []
+        for board_id in sorted({int(r["board_id"]) for r in member_boards}):
+            slug = await self._move_membership(tx, board_id, old, c.session_uuid)
+            if slug is not None:
+                moved.append(slug)
+        await tx.execute(
+            "UPDATE board_boards SET owner_uuid = ? WHERE owner_uuid = ?", c.session_uuid, old
+        )
+        await tx.execute(
+            "UPDATE board_boards SET created_by_uuid = ? WHERE created_by_uuid = ?",
+            c.session_uuid,
+            old,
+        )
+        await tx.execute(
+            "UPDATE board_members SET invited_by_uuid = ? WHERE invited_by_uuid = ?",
+            c.session_uuid,
+            old,
+        )
+        await tx.execute(
+            "UPDATE board_posts SET author_uuid = ? WHERE author_uuid = ? AND NOT EXISTS "
+            "(SELECT 1 FROM board_posts q WHERE q.board_id = board_posts.board_id "
+            "AND q.author_uuid = ? AND q.idempotency_key = board_posts.idempotency_key)",
+            c.session_uuid,
+            old,
+            c.session_uuid,
+        )
+        await tx.execute(
+            "UPDATE board_sessions SET name_seen_at = NULL WHERE session_uuid = ?", old
+        )
+        return moved, []
+
+    async def _move_membership(self, tx: BoardTx, board_id: int, old: str, new: str) -> str | None:
+        """Re-home old's member row on one board; merge into new's own row if any."""
+        prior = await self._member(tx, board_id, old, lock=True)
+        if prior is None:
+            return None
+        board = await tx.fetchrow("SELECT slug FROM board_boards WHERE id = ?", board_id)
+        rank = {"owner": 3, "member": 2, "invited": 1}
+        own = await self._member(tx, board_id, new, lock=True)
+        if own is None:
+            await tx.execute(
+                "UPDATE board_members SET session_uuid = ? WHERE id = ?", new, prior["id"]
+            )
+        else:
+            cursor = max(int(prior["last_read_seq"]), int(own["last_read_seq"]))
+            keep, drop = (own, prior) if rank[own["role"]] >= rank[prior["role"]] else (prior, own)
+            await self._pushes_to_digest(tx, int(drop["id"]), int(keep["id"]))
+            await self._remove_member(tx, int(drop["id"]))
+            await tx.execute(
+                "UPDATE board_members SET session_uuid = ?, last_read_seq = ? WHERE id = ?",
+                new,
+                cursor,
+                keep["id"],
+            )
+        return board["slug"] if board else None
 
     async def _lock_boards(self, tx: BoardTx, board_ids: Any) -> None:
         """PG: take board-row locks in ascending id order (no-op on SQLite)."""
@@ -838,10 +999,13 @@ class BoardEngine:
         c = _caller(caller)
         now = self.now()
         async with self._tx() as tx:
+            await self._authed_caller(tx, c, minting=True)
             await self._touch(tx, c, now)
+            minted = await self._mint_secret(tx, c.session_uuid)
             # Held to commit: an invite of this name either committed before the
             # select below (and is matched) or resolves against this claim.
             await tx.lock_names([c.session_name])
+            proof_moved, warnings = await self._proof_rebind(tx, c)
             me = await self._stored_claim(tx, c)
             resolved: list[str] = []
             candidates: list[dict[str, Any]] = []
@@ -927,13 +1091,20 @@ class BoardEngine:
                 if await self._drop_superseded(tx, row["board_id"], c):
                     note_merge(row["slug"])
                 resolved.append(row["slug"])
-        return {
+        result: dict[str, Any] = {
             "status": "success",
             "session_uuid": c.session_uuid,
             "resolved": resolved,
             "rebound": rebound,
             "merged": merged,
         }
+        if minted is not None:
+            result["secret"] = minted
+        if proof_moved:
+            result["proof_rebound"] = proof_moved
+        if warnings:
+            result["warnings"] = warnings
+        return result
 
     @_guard
     async def board_open(
@@ -1108,6 +1279,7 @@ class BoardEngine:
         c = _caller(caller)
         now = self.now()
         async with self._session(c, now) as tx:
+            _, warnings = await self._proof_rebind(tx, c)
             board = await self._board(tx, slug, lock=True)
             self._open(board)
             member = await self._member(tx, board["id"], c.session_uuid)
@@ -1142,6 +1314,8 @@ class BoardEngine:
                     member = {"id": int(created[0]["id"]), "last_read_seq": 0}
             await self._drop_superseded(tx, board["id"], c)
             result = await self._read(tx, board, member["id"], 20, c.session_uuid)
+        if warnings:
+            result["warnings"] = warnings
         return result | {"status": "success"}
 
     async def _superseded(
@@ -2557,7 +2731,7 @@ class BoardEngine:
     # ------------------------------------------------------------------- digest
 
     @_guard
-    async def board_digest(self, session_uuid: str) -> dict[str, Any]:
+    async def board_digest(self, session_uuid: str, secret: str | None = None) -> dict[str, Any]:
         """Plain-text digest for one session ('' when there is nothing to say).
 
         Runs on every prompt: no cursor is advanced, and the empty path is a
@@ -2567,6 +2741,7 @@ class BoardEngine:
             raise BoardError("invalid_params", "session_uuid is required")
         now = self.now()
         async with self._session(None, now) as tx:
+            await self._verify_secret(tx, session_uuid, secret)
             if tx.text_timestamps:
                 seen = await tx.newest(
                     "SELECT last_seen_at FROM board_sessions WHERE session_uuid = ?",

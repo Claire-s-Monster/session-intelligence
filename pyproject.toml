@@ -70,6 +70,8 @@ http-server = { cmd = "python src/http_lean_server.py", env = { PYTHONPATH = "sr
 start-daemon = { cmd = "scripts/session-intelligence-daemon.sh start", env = { PYTHONPATH = "src" } }
 stop-daemon = { cmd = "scripts/session-intelligence-daemon.sh stop" }
 daemon-status = { cmd = "scripts/session-intelligence-daemon.sh status" }
+# Operator-only board admin (e.g. board-admin reset-secret <session_uuid>)
+board-admin = { cmd = "python scripts/board_admin.py", env = { PYTHONPATH = "src" } }
 # Database migration tasks
 migrate-from-sqlite = { cmd = "python -m persistence.migration sqlite-to-postgres", env = { PYTHONPATH = "src" } }
 db-export = { cmd = "python -m persistence.migration export", env = { PYTHONPATH = "src" } }

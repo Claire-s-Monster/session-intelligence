@@ -155,6 +155,7 @@ async def test_full_flow_over_transport(call):
 
     reg = await call("board_register", {"caller": peer})
     assert reg["status"] == "success"
+    peer = {**peer, "secret": reg["result"]["secret"]}
     opened = await call(
         "board_open",
         {
@@ -180,7 +181,9 @@ async def test_full_flow_over_transport(call):
     )
     assert marked["result"]["sent"] == 1
 
-    digest = await call("board_digest", {"session_uuid": peer["session_uuid"]})
+    digest = await call(
+        "board_digest", {"session_uuid": peer["session_uuid"], "secret": peer["secret"]}
+    )
     assert digest["status"] == "success"
     assert f"- invite: {slug} from owner (now) -> /board join {slug}" in digest["result"]["digest"]
 
@@ -289,7 +292,7 @@ async def test_rest_board_digest_empty_and_non_empty(rest, stack):
     assert (await rest.post("/tools/board_status")).json()["status"] == "success"
 
     lean, _app = stack
-    await lean.tool_registry["board_register"]["implementation"](caller=peer)
+    registered = await lean.tool_registry["board_register"]["implementation"](caller=peer)
     opened = await lean.tool_registry["board_open"]["implementation"](
         caller=owner,
         slug=slug,
@@ -300,7 +303,12 @@ async def test_rest_board_digest_empty_and_non_empty(rest, stack):
     )
     assert opened["status"] == "success", opened
 
-    full = await rest.post("/tools/board_digest", json={"session_uuid": peer["session_uuid"]})
+    denied = await rest.post("/tools/board_digest", json={"session_uuid": peer["session_uuid"]})
+    assert denied.json()["code"] == "invalid_secret"
+    full = await rest.post(
+        "/tools/board_digest",
+        json={"session_uuid": peer["session_uuid"], "secret": registered["secret"]},
+    )
     assert full.status_code == 200
     body = full.json()
     assert body["status"] == "success"

@@ -25,6 +25,15 @@ CALLER_SCHEMA: dict[str, Any] = {
         "session_name": {"type": "string"},
         "session_ref": {"type": "string"},
         "project_path": {"type": "string"},
+        "secret": {"type": "string", "description": "Session secret issued by board_register."},
+        "previous_session_uuid": {"type": "string"},
+        "previous_secret": {
+            "type": "string",
+            "description": (
+                "With previous_session_uuid, on board_register/board_join: proves this "
+                "session replaced that one and takes over its boards regardless of ref."
+            ),
+        },
     },
     "required": ["session_uuid", "session_name"],
 }
@@ -333,7 +342,7 @@ def build_board_registry(
         "Round-table board: plain-text digest for one session (at most 8 lines of 160 "
         "chars; empty string when nothing to say). Never advances read cursors. "
         "Result: {digest}.",
-        {"session_uuid": {"type": "string"}},
+        {"session_uuid": {"type": "string"}, "secret": {"type": "string"}},
         ["session_uuid"],
         [{"session_uuid": _CALLER_EX["session_uuid"]}],
     )

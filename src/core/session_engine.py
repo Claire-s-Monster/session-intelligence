@@ -100,6 +100,11 @@ debug_logger = configure_debug_logger(
     "session_intelligence_engine_debug", "%(asctime)s [ENGINE-DEBUG] %(message)s"
 )
 
+# Issue #284: how a session started, and caller-metadata keys with typed homes
+# (everything else the caller sends is kept in metadata.custom_attributes).
+_START_SOURCES = frozenset({"startup", "clear", "compact", "resume"})
+_CREATE_TYPED_METADATA_KEYS = frozenset({"user", "tags", "project_path"})
+
 # UNKNOWN_PROJECT_PATH is imported above from models.session_models (its
 # canonical home as of issue #154, since models cannot import back from this
 # module). Never fall back to the server's own cwd: this process runs from
@@ -1078,6 +1083,8 @@ class SessionIntelligenceEngine:
         include_details: bool = False,
         parent_project_name: str | None = None,
         rebind_project: bool = False,
+        previous_session_id: str | None = None,
+        start_source: str | None = None,
     ) -> SessionResult:
         """
         Comprehensive session lifecycle management with intelligent tracking.
@@ -1106,6 +1113,12 @@ class SessionIntelligenceEngine:
         parent_project_name sets the bound project's parent (rejections become
         ``warnings``); rebind_project=True moves an adopted session (and its
         entries scoped to the old name) to a different project_name.
+
+        On create (new or adopt), previous_session_id links the session to the
+        one it replaced after /clear, /compact or /resume (stored as
+        metadata.parent_session; first link wins) and start_source records how
+        the session started. Rejected links are reported in ``warnings``; the
+        predecessor row is never modified (issue #284).
         """
         try:
             result = await self._manage_lifecycle_impl(
@@ -1121,6 +1134,8 @@ class SessionIntelligenceEngine:
                 include_details=include_details,
                 parent_project_name=parent_project_name,
                 rebind_project=rebind_project,
+                previous_session_id=previous_session_id,
+                start_source=start_source,
             )
             # Issue #241: say who supplied the recorded path. No session_data
             # (e.g. an error/no-row result) leaves it unset (legacy fallback).
@@ -1131,6 +1146,7 @@ class SessionIntelligenceEngine:
                     recorded, usable_project_path(project_path)
                 )
             await self._fill_parent_project(result)
+            await self._fill_session_link(result, data)
             return result
         except SessionContextRequiredError:
             raise
@@ -1156,6 +1172,8 @@ class SessionIntelligenceEngine:
         include_details: bool = False,
         parent_project_name: str | None = None,
         rebind_project: bool = False,
+        previous_session_id: str | None = None,
+        start_source: str | None = None,
     ) -> SessionResult:
         """Session lifecycle management.
 
@@ -1205,6 +1223,9 @@ class SessionIntelligenceEngine:
                         session_name=session_name,
                         rebind_project=rebind_project,
                         include_details=include_details,
+                        extra_metadata=create_metadata,
+                        previous_session_id=previous_session_id,
+                        start_source=start_source,
                     )
                     return await self._finish_create(adopted, parent_project_name)
 
@@ -1227,6 +1248,15 @@ class SessionIntelligenceEngine:
                 session_name=session_name,
                 session_id=session_id,
             )
+            if isinstance(result.session_data, Session):
+                if isinstance(start_source, str) and start_source in _START_SOURCES:
+                    # A valid explicit start_source beats metadata.start_source.
+                    result.session_data.metadata.custom_attributes.pop("start_source", None)
+                await self._link_previous_session(
+                    result.session_data, previous_session_id, start_source, result.warnings
+                )
+                if self.use_filesystem:
+                    self._write_session_metadata_file(result.session_data)
             # Persist session to DB so FK references work
             if result.status == "success" and self.database:
                 if not isinstance(result.session_data, Session):
@@ -1241,6 +1271,15 @@ class SessionIntelligenceEngine:
                         )
                     except Exception as e:
                         debug_logger.error(f"Error persisting session to DB: {e}")
+                        result.warnings.append(
+                            {
+                                "kind": "session_persist_failed",
+                                "message": (
+                                    "session is cached in memory but the database write "
+                                    "failed; it may not survive a restart"
+                                ),
+                            }
+                        )
             return await self._finish_create(result, parent_project_name)
         elif operation == "resume":
             return await self._resume_session(
@@ -1286,8 +1325,11 @@ class SessionIntelligenceEngine:
         session_name: str | None,
         rebind_project: bool,
         include_details: bool,
+        extra_metadata: dict[str, Any] | None = None,
+        previous_session_id: str | None = None,
+        start_source: str | None = None,
     ) -> SessionResult:
-        """Create-adopt of an existing session row (issues #115, #218, #241, #281)."""
+        """Create-adopt of an existing session row (issues #115, #218, #241, #281, #284)."""
         session_id = existing.id
         self._current_session_id = session_id
         self._current_session_set_in_process = True
@@ -1312,6 +1354,16 @@ class SessionIntelligenceEngine:
             if existing.session_name:
                 message += f"; renamed session_name {existing.session_name!r} -> {session_name!r}"
             existing.session_name = session_name
+            changed = True
+        # Issue #284: caller metadata fills gaps (never overwrites), and the
+        # optional predecessor link / start_source are recorded.
+        # The link runs first so an explicit start_source beats metadata.start_source.
+        if await self._link_previous_session(existing, previous_session_id, start_source, warnings):
+            changed = True
+        if self._merge_caller_metadata(existing, extra_metadata):
+            changed = True
+        # _merge_caller_metadata may add an invalid metadata start_source.
+        if await self._link_previous_session(existing, None, None, warnings):
             changed = True
         # Issue #241: adopting a hook-created (sentinel-path) session
         # with a real path binds it; a real stored path is kept.
@@ -1348,6 +1400,8 @@ class SessionIntelligenceEngine:
         moved_counts: dict[str, int] | None = None
         if changed:
             self.mark_dirty(session_id)
+            if self.use_filesystem and (self.claude_sessions_path / session_id).is_dir():
+                self._write_session_metadata_file(existing)
             if self.database:
                 if moved_from is not None:
                     # Rebind first: it moves the session row and its entries in one
@@ -1378,6 +1432,169 @@ class SessionIntelligenceEngine:
             moved_from=moved_from,
             moved_counts=moved_counts if moved_from is not None else None,
         )
+
+    @staticmethod
+    def _merge_caller_metadata(session: Session, extra: dict[str, Any] | None) -> bool:
+        """Merge caller metadata into an adopted session without overwriting (issue #284).
+
+        git_branch/git_commit fill typed gaps; other keys (e.g. the SessionStart
+        hook's claude_session_id) go to custom_attributes. user, tags and
+        project_path are handled elsewhere. Returns True if anything changed.
+        """
+        meta = session.metadata
+        changed = False
+        tags = (extra or {}).get("tags")
+        if isinstance(tags, list):
+            for tag in tags:
+                if isinstance(tag, str) and tag not in meta.tags:
+                    meta.tags.append(tag)
+                    changed = True
+        user = (extra or {}).get("user")
+        if isinstance(user, str) and user and meta.user == "claude" and user != "claude":
+            # "claude" is the create default, so it is a gap, not a caller choice.
+            meta.user = user
+            changed = True
+        for key, value in (extra or {}).items():
+            if key in _CREATE_TYPED_METADATA_KEYS or value is None:
+                continue
+            if key in ("git_branch", "git_commit"):
+                if getattr(meta, key) is None:
+                    setattr(meta, key, value)
+                    changed = True
+            elif key not in meta.custom_attributes:
+                meta.custom_attributes[key] = value
+                changed = True
+        return changed
+
+    async def _link_previous_session(
+        self,
+        session: Session,
+        previous_session_id: str | None,
+        start_source: str | None,
+        warnings: list[dict[str, Any]],
+    ) -> bool:
+        """Record the predecessor link and start_source on ``session`` (issue #284).
+
+        First link wins: a different later value gives ``previous_session_conflict``;
+        a self-link gives ``previous_session_self``; an id with no session gives
+        ``previous_session_unknown``. The predecessor itself is never touched.
+        Returns True if the session metadata changed.
+        """
+        meta = session.metadata
+        changed = False
+        prev = previous_session_id.strip() if isinstance(previous_session_id, str) else ""
+        if prev:
+            if prev == session.id:
+                kind, text = "previous_session_self", "previous_session_id equals this session"
+            elif meta.parent_session == prev:
+                kind, text = "", ""
+            elif meta.parent_session:
+                kind = "previous_session_conflict"
+                text = f"already linked to {meta.parent_session!r}; {prev!r} was not stored"
+            else:
+                exists = await self._session_exists(prev)
+                if exists is None:
+                    kind, text = (
+                        "previous_session_lookup_failed",
+                        f"could not look up {prev!r}; link not stored, retry",
+                    )
+                elif not exists:
+                    kind, text = "previous_session_unknown", f"no session {prev!r}"
+                elif meta.parent_session and meta.parent_session != prev:
+                    # Re-checked after the await: a concurrent call may have
+                    # linked this session meanwhile; the first link wins.
+                    kind = "previous_session_conflict"
+                    text = f"already linked to {meta.parent_session!r}; {prev!r} was not stored"
+                else:
+                    if meta.parent_session != prev:
+                        meta.parent_session = prev
+                        changed = True
+                    kind, text = "", ""
+            if kind:
+                warnings.append({"kind": kind, "message": text})
+        if start_source is not None:
+            if isinstance(start_source, str) and start_source in _START_SOURCES:
+                if "start_source" not in meta.custom_attributes:
+                    meta.custom_attributes["start_source"] = start_source
+                    changed = True
+            else:
+                warnings.append(
+                    {
+                        "kind": "start_source_invalid",
+                        "message": f"start_source must be one of {sorted(_START_SOURCES)}",
+                    }
+                )
+        # A metadata-supplied start_source is validated like the explicit one.
+        stored = meta.custom_attributes.get("start_source")
+        if stored is not None and not (isinstance(stored, str) and stored in _START_SOURCES):
+            del meta.custom_attributes["start_source"]
+            changed = True
+            warnings.append(
+                {
+                    "kind": "start_source_invalid",
+                    "message": f"metadata.start_source must be one of {sorted(_START_SOURCES)}",
+                }
+            )
+        return changed
+
+    async def _session_exists(self, session_id: str) -> bool | None:
+        """Read-only existence check that never hydrates or dirties session_cache.
+
+        Returns None when the lookup itself failed (not the same as missing).
+        """
+        if session_id in self.session_cache:
+            return True
+        if not self.database:
+            return False
+        try:
+            return bool(await self.database.get_session(session_id))
+        except Exception as e:
+            debug_logger.warning(f"Predecessor lookup failed for {session_id!r}: {e!r}")
+            return None
+
+    def _write_session_metadata_file(self, session: Session) -> None:
+        """Rewrite session-metadata.json so filesystem resume sees link/metadata edits."""
+        try:
+            path = self.claude_sessions_path / session.id / "session-metadata.json"
+            with open(path, "w") as f:
+                json.dump(session.model_dump(), f, indent=2, default=str)
+        except Exception as e:
+            debug_logger.warning(f"Session metadata file rewrite skipped: {e!r}")
+
+    async def _fill_session_link(self, result: SessionResult, data: Any) -> None:
+        """Set top-level previous_session_id/start_source on a lifecycle result (issue #284).
+
+        Reads the Session in hand, else the cache, else the stored row directly;
+        never hydrates, so a finalized session is not put back in session_cache.
+        """
+        meta: Any
+        if isinstance(data, dict) and "previous_session_id" in data and "start_source" in data:
+            # Compact result (no metadata blob): it already carries both fields.
+            result.previous_session_id = data["previous_session_id"]
+            result.start_source = data["start_source"]
+            return
+        if isinstance(data, Session):
+            meta = data.metadata
+        elif (cached := self.session_cache.get(result.session_id)) is not None:
+            meta = cached.metadata
+        elif self.database and result.session_id not in ("error", "none"):
+            try:
+                row = await self.database.get_session(result.session_id)
+            except Exception as e:
+                debug_logger.warning(f"Session link lookup skipped: {e!r}")
+                return
+            meta = (row or {}).get("metadata")
+            if not isinstance(meta, dict):
+                return
+        else:
+            return
+        if isinstance(meta, dict):
+            parent = meta.get("parent_session")
+            attrs = meta.get("custom_attributes") or {}
+        else:
+            parent, attrs = meta.parent_session, meta.custom_attributes
+        result.previous_session_id = parent
+        result.start_source = attrs.get("start_source")
 
     async def _fill_parent_project(self, result: SessionResult) -> None:
         """Fill ``parent_project_name`` from the projects table when still unset.
@@ -1471,6 +1688,13 @@ class SessionIntelligenceEngine:
             git_branch=metadata.get("git_branch"),
             git_commit=metadata.get("git_commit"),
             tags=metadata.get("tags", []),
+            custom_attributes={
+                k: v
+                for k, v in metadata.items()
+                if k not in _CREATE_TYPED_METADATA_KEYS
+                and k not in ("git_branch", "git_commit")
+                and v is not None
+            },
         )
 
         # Create session object
@@ -1920,6 +2144,8 @@ class SessionIntelligenceEngine:
             "started_at": session.started.isoformat(),
             "completed_at": session.completed.isoformat() if session.completed else None,
             "last_seen_at": session.last_seen_at.isoformat() if session.last_seen_at else None,
+            "previous_session_id": session.metadata.parent_session,
+            "start_source": session.metadata.custom_attributes.get("start_source"),
             "counts": {
                 "agents_executed": len(agents),
                 "total_steps": sum(len(a.execution_steps) for a in agents),
@@ -3483,6 +3709,10 @@ class SessionIntelligenceEngine:
                 DashboardType.DECISIONS: self._dashboard_decisions_metrics,
             }[view](session)
 
+        # Issue #284: the /clear-/compact-/resume chain, both directions.
+        metrics["previous_session_id"] = session.metadata.parent_session
+        metrics["successor_session_ids"] = await self._successor_session_ids(session_id)
+
         insights: list[str] = []
         failed = self._derive_execution_counts(session)["failed_executions"]
         if failed and view != DashboardType.HEALTH:
@@ -3495,6 +3725,16 @@ class SessionIntelligenceEngine:
             insights=insights,
             real_time_data=False,
         )
+
+    async def _successor_session_ids(self, session_id: str) -> list[str]:
+        """Up to 20 sessions linked to ``session_id`` as predecessor, newest first."""
+        if not self.database:
+            return []
+        try:
+            return await self.database.list_successor_session_ids(session_id, 20)
+        except Exception as e:
+            debug_logger.warning(f"Successor lookup skipped for {session_id!r}: {e!r}")
+            return []
 
     def _dashboard_overview_metrics(self, session: Session) -> dict[str, Any]:
         counts = self._derive_execution_counts(session)

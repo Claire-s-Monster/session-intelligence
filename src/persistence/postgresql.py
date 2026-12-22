@@ -804,6 +804,20 @@ class PostgreSQLBackend(BaseDatabaseBackend):
             return None
 
     @db_retry
+    async def list_successor_session_ids(self, session_id: str, limit: int = 20) -> list[str]:
+        """IDs of sessions whose metadata.parent_session is ``session_id`` (issue #284)."""
+        pool = self._ensure_connected()
+
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT id FROM sessions WHERE metadata->>'parent_session' = $1 "
+                "ORDER BY started_at DESC, id DESC LIMIT $2",
+                session_id,
+                limit,
+            )
+        return [row["id"] for row in rows]
+
+    @db_retry
     async def heal_session_project(
         self,
         session_id: str,

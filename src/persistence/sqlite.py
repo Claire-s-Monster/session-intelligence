@@ -794,6 +794,17 @@ class SQLiteBackend(BaseDatabaseBackend):
             return self._normalize_session_data(dict(row))
         return None
 
+    async def list_successor_session_ids(self, session_id: str, limit: int = 20) -> list[str]:
+        """IDs of sessions whose metadata.parent_session is ``session_id`` (issue #284)."""
+        conn = self._ensure_connected()
+
+        cursor = await conn.execute(
+            "SELECT id FROM sessions WHERE json_extract(metadata, '$.parent_session') = ? "
+            "ORDER BY started_at DESC, id DESC LIMIT ?",
+            (session_id, limit),
+        )
+        return [row["id"] for row in await cursor.fetchall()]
+
     async def heal_session_project(
         self,
         session_id: str,

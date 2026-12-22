@@ -64,6 +64,12 @@ async def test_register_without_or_with_a_wrong_secret_is_rejected_and_not_remin
 async def test_concurrent_registers_mint_exactly_one_secret(raw_board, db):
     caller = make_caller("racer")
     results = await asyncio.gather(*(raw_board.board_register(caller=caller) for _ in range(5)))
+    # Exactly one call mints. Each other call either registered before the mint
+    # (success, no secret) or was refused with invalid_secret after it; nothing
+    # else (no other error code) may be hiding behind the filter.
+    for r in results:
+        assert r["status"] == "success" or r.get("code") == "invalid_secret", r
+    assert [r["status"] for r in results if "secret" in r] == ["success"]
     minted = [r["secret"] for r in results if "secret" in r]
     assert len(minted) == 1
     stored = await rows(
@@ -168,6 +174,39 @@ async def test_proof_rebind_moves_ownership_and_membership_despite_a_different_r
     assert "warnings" not in joined
     assert await members_of(db, new_member["session_uuid"]) == [member_row]
     assert await members_of(db, old_member["session_uuid"]) == []
+
+
+async def test_proof_rebind_revokes_the_old_secret_and_moves_conflicting_posts(
+    raw_board, db, clock
+):
+    old = await reg(raw_board, "lead", ref="aaaaaa")
+    await open_board(raw_board, old)
+    first = await post(raw_board, old, kind="update", idempotency_key="k1")
+    assert first["status"] == "success"
+    clock.advance(minutes=1)
+
+    new = make_caller("lead", ref="cccccc")
+    out = await raw_board.board_register(
+        caller={
+            **new,
+            "previous_session_uuid": old["session_uuid"],
+            "previous_secret": old["secret"],
+        }
+    )
+    assert out["proof_rebound"] == ["hb-api"]
+    new["secret"] = out["secret"]
+    # the new session already used the same key on that board: no constraint error
+    again = await post(raw_board, new, kind="update", idempotency_key="k1")
+    assert again["status"] == "success"
+    left = await rows(
+        db, "SELECT 1 AS x FROM board_posts WHERE author_uuid = ?", old["session_uuid"]
+    )
+    assert left == []
+
+    # the replaced session cannot authenticate any more
+    refused = await post(raw_board, old, kind="update")
+    assert refused["status"] == "error"
+    assert refused["code"] == "invalid_secret"
 
 
 async def test_bad_proof_warns_and_leaves_the_high2_behaviour(raw_board, db, clock):

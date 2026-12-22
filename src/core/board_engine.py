@@ -236,6 +236,11 @@ def _secret_matches(stored: str | None, presented: str | None) -> bool:
     return hmac.compare_digest(stored.encode(), _hash_secret(presented).encode())
 
 
+#: Stored in place of a hash once a proof rebind replaced the session: never equals
+#: a sha256 hex digest, so the replaced uuid cannot authenticate again.
+_REVOKED_HASH = "revoked"
+
+
 def _secret_required() -> bool:
     """BOARD_REQUIRE_SECRET truthy: rows without a secret hash are refused too."""
     return os.environ.get("BOARD_REQUIRE_SECRET", "").strip().lower() in ("1", "true", "yes")
@@ -464,13 +469,29 @@ class BoardEngine:
         )
 
     @asynccontextmanager
-    async def _session(self, caller: BoardCaller | None, now: datetime) -> AsyncIterator[BoardTx]:
-        """Sweep in a short transaction of its own, then open the tool's transaction.
+    async def _session(
+        self,
+        caller: BoardCaller | None,
+        now: datetime,
+        *,
+        digest_auth: tuple[str, str | None] | None = None,
+    ) -> AsyncIterator[BoardTx]:
+        """Authenticate, sweep in a short transaction of its own, then open the tool's.
 
         The sweep used to share the tool's transaction, which on PG held push-row
         locks while the tool waited for board and member rows: the reverse of
         the post path's order, so the two could deadlock.
+
+        An unauthenticated request is refused by a read-only check BEFORE the
+        sweep, so it changes no delivery state. The tool's transaction verifies
+        again under a row lock, which closes the race with a concurrent register.
         """
+        if caller is not None:
+            async with self._tx() as auth_tx:
+                await self._authed_caller(auth_tx, caller)
+        elif digest_auth is not None:
+            async with self._tx() as auth_tx:
+                await self._verify_secret(auth_tx, *digest_auth)
         async with self._tx() as sweep_tx:
             await self._sweep(sweep_tx, now)
         async with self._tx() as tx:
@@ -482,9 +503,15 @@ class BoardEngine:
     async def _verify_secret(
         self, tx: BoardTx, uuid: str, secret: str | None, *, minting: bool = False
     ) -> None:
-        """Raise unless `secret` proves the caller owns `uuid` (see _authed_caller)."""
+        """Raise unless `secret` proves the caller owns `uuid` (see _authed_caller).
+
+        The row is read FOR UPDATE (PG): a concurrent register that is minting the
+        first secret holds that lock to commit, so a secretless caller waits for it
+        and then sees the hash instead of passing on the pre-mint state.
+        """
         row = await tx.fetchrow(
-            "SELECT secret_hash FROM board_sessions WHERE session_uuid = ?", uuid
+            "SELECT secret_hash FROM board_sessions WHERE session_uuid = ?" + tx.board_lock,
+            uuid,
         )
         stored = row["secret_hash"] if row else None
         if stored:
@@ -535,15 +562,23 @@ class BoardEngine:
         )
         return secret if changed else None
 
-    async def _proof_rebind(self, tx: BoardTx, c: BoardCaller) -> tuple[list[str], list[str]]:
+    async def _proof_rebind(
+        self, tx: BoardTx, c: BoardCaller, *, join_slug: str | None = None
+    ) -> tuple[list[str], list[str]]:
         """Take over a previous session's rows when its secret is proven.
 
         Returns (slugs moved, warnings). No previous_* fields: nothing happens.
         Bad or missing proof: warning only, no move. With proof every board
         membership, owned board, authored post (owed pushes follow the author)
         and invite of previous_session_uuid moves to the caller regardless of
-        ref. The old registry row keeps its secret but loses its name claim,
-        so it stops resolving as an address.
+        ref. The old registry row loses its name claim and its secret is revoked
+        (an operator reset can clear it), so the replaced session cannot act or
+        re-claim the name afterwards.
+
+        The old registry row is locked first, which serializes the rebind with
+        any in-flight call of the old session (those hold that row to commit);
+        the snapshot of its boards is taken only after that. `join_slug` puts
+        the board a join is about to lock into the same ascending lock order.
         """
         old = c.previous_session_uuid
         if old is None and c.previous_secret is None:
@@ -553,7 +588,8 @@ class BoardEngine:
         row = None
         if old is not None:
             row = await tx.fetchrow(
-                "SELECT secret_hash FROM board_sessions WHERE session_uuid = ?", old
+                "SELECT secret_hash FROM board_sessions WHERE session_uuid = ?" + tx.board_lock,
+                old,
             )
         if old is None or row is None or not _secret_matches(row["secret_hash"], c.previous_secret):
             return [], ["previous_secret_invalid"]
@@ -561,9 +597,21 @@ class BoardEngine:
             "SELECT board_id FROM board_members WHERE session_uuid = ?", old
         )
         owned = await tx.fetch("SELECT id FROM board_boards WHERE owner_uuid = ?", old)
-        await self._lock_boards(
-            tx, [r["board_id"] for r in member_boards] + [r["id"] for r in owned]
+        # Posts can sit on boards the old session no longer belongs to; the
+        # author update below must not race a concurrent insert there.
+        posted = await tx.fetch(
+            "SELECT DISTINCT board_id FROM board_posts WHERE author_uuid = ?", old
         )
+        lock_ids = (
+            [r["board_id"] for r in member_boards]
+            + [r["id"] for r in owned]
+            + [r["board_id"] for r in posted]
+        )
+        if join_slug is not None:
+            target = await tx.fetchrow("SELECT id FROM board_boards WHERE slug = ?", join_slug)
+            if target is not None:
+                lock_ids.append(target["id"])
+        await self._lock_boards(tx, lock_ids)
         moved: list[str] = []
         for board_id in sorted({int(r["board_id"]) for r in member_boards}):
             slug = await self._move_membership(tx, board_id, old, c.session_uuid)
@@ -582,16 +630,24 @@ class BoardEngine:
             c.session_uuid,
             old,
         )
+        # An old post whose idempotency key the caller already used would break
+        # the (board, author, key) unique constraint: it loses its key (the
+        # caller's post keeps answering retries) and still moves to the caller.
         await tx.execute(
-            "UPDATE board_posts SET author_uuid = ? WHERE author_uuid = ? AND NOT EXISTS "
+            "UPDATE board_posts SET idempotency_key = NULL WHERE author_uuid = ? "
+            "AND idempotency_key IS NOT NULL AND EXISTS "
             "(SELECT 1 FROM board_posts q WHERE q.board_id = board_posts.board_id "
             "AND q.author_uuid = ? AND q.idempotency_key = board_posts.idempotency_key)",
-            c.session_uuid,
             old,
             c.session_uuid,
         )
         await tx.execute(
-            "UPDATE board_sessions SET name_seen_at = NULL WHERE session_uuid = ?", old
+            "UPDATE board_posts SET author_uuid = ? WHERE author_uuid = ?", c.session_uuid, old
+        )
+        await tx.execute(
+            "UPDATE board_sessions SET name_seen_at = NULL, secret_hash = ? WHERE session_uuid = ?",
+            _REVOKED_HASH,
+            old,
         )
         return moved, []
 
@@ -1279,7 +1335,7 @@ class BoardEngine:
         c = _caller(caller)
         now = self.now()
         async with self._session(c, now) as tx:
-            _, warnings = await self._proof_rebind(tx, c)
+            _, warnings = await self._proof_rebind(tx, c, join_slug=slug)
             board = await self._board(tx, slug, lock=True)
             self._open(board)
             member = await self._member(tx, board["id"], c.session_uuid)
@@ -2740,7 +2796,7 @@ class BoardEngine:
         if not isinstance(session_uuid, str) or not session_uuid:
             raise BoardError("invalid_params", "session_uuid is required")
         now = self.now()
-        async with self._session(None, now) as tx:
+        async with self._session(None, now, digest_auth=(session_uuid, secret)) as tx:
             await self._verify_secret(tx, session_uuid, secret)
             if tx.text_timestamps:
                 seen = await tx.newest(

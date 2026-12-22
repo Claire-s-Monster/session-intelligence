@@ -104,11 +104,19 @@ def build_board_registry(
         "with the same name is rebound to this uuid (member id, read cursor and pending "
         "pushes kept) when this uuid's stored ref does not conflict (both null, equal, or "
         "the old one null) and its name claim is strictly newer. Never moves an owner row "
-        "or the board's owner: a /clear'd owner reclaims its board with board_join on that "
-        "slug (or board_transfer_owner). Returns "
+        "or the board's owner unless previous_session_uuid + previous_secret prove this "
+        "session replaced that one: then every board, ownership, post and invite of the "
+        "old uuid moves here regardless of ref and the old secret is revoked (without "
+        "proof a /clear'd owner reclaims its board with board_join, or board_transfer_owner). "
+        "The first register of a uuid mints a session secret and returns it ONCE as "
+        "`secret`; once a session has one, every caller-bearing call (this one included) "
+        "must send it as caller.secret, else invalid_secret (a lost secret is reset by an "
+        "operator). Sessions that never minted one keep working unless the server sets "
+        "BOARD_REQUIRE_SECRET. Returns "
         "{session_uuid, resolved: [slugs whose invites resolved], rebound: [slugs whose "
         "rows were rebound], merged: [slugs where old rows were folded into this uuid's "
-        "existing row, furthest read cursor kept]}. " + _ERRORS,
+        "existing row, furthest read cursor kept], secret (first register only), "
+        "proof_rebound, warnings}. " + _ERRORS,
         caller,
         ["caller"],
         [{"caller": _CALLER_EX}],
@@ -159,8 +167,10 @@ def build_board_registry(
         "Round-table board: join an open board (accepts an invite or joins fresh). A row "
         "held by an older uuid with your name is rebound to you when your stored ref does "
         "not conflict and your name claim is strictly newer. This is the only call that "
-        "rebinds an OWNER row (a /clear'd owner reclaiming its board; the board's owner "
-        "follows); board_register never does. Returns unread posts like board_read.",
+        "rebinds an OWNER row by name (a /clear'd owner reclaiming its board; the board's "
+        "owner follows); board_register only does so with previous_session_uuid + "
+        "previous_secret proof, which board_join accepts too. Needs caller.secret once "
+        "the session has one. Returns unread posts like board_read.",
         {**caller, "slug": SLUG_SCHEMA},
         ["caller", "slug"],
         [{"caller": _CALLER_EX, "slug": "hb-compat-event-api"}],
@@ -341,6 +351,7 @@ def build_board_registry(
         engine.board_digest,
         "Round-table board: plain-text digest for one session (at most 8 lines of 160 "
         "chars; empty string when nothing to say). Never advances read cursors. "
+        "`secret` is required once the session has one (else invalid_secret). "
         "Result: {digest}.",
         {"session_uuid": {"type": "string"}, "secret": {"type": "string"}},
         ["session_uuid"],

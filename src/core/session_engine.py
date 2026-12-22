@@ -1249,9 +1249,14 @@ class SessionIntelligenceEngine:
                 session_id=session_id,
             )
             if isinstance(result.session_data, Session):
+                if isinstance(start_source, str) and start_source in _START_SOURCES:
+                    # A valid explicit start_source beats metadata.start_source.
+                    result.session_data.metadata.custom_attributes.pop("start_source", None)
                 await self._link_previous_session(
                     result.session_data, previous_session_id, start_source, result.warnings
                 )
+                if self.use_filesystem:
+                    self._write_session_metadata_file(result.session_data)
             # Persist session to DB so FK references work
             if result.status == "success" and self.database:
                 if not isinstance(result.session_data, Session):
@@ -1266,6 +1271,15 @@ class SessionIntelligenceEngine:
                         )
                     except Exception as e:
                         debug_logger.error(f"Error persisting session to DB: {e}")
+                        result.warnings.append(
+                            {
+                                "kind": "session_persist_failed",
+                                "message": (
+                                    "session is cached in memory but the database write "
+                                    "failed; it may not survive a restart"
+                                ),
+                            }
+                        )
             return await self._finish_create(result, parent_project_name)
         elif operation == "resume":
             return await self._resume_session(
@@ -1343,9 +1357,13 @@ class SessionIntelligenceEngine:
             changed = True
         # Issue #284: caller metadata fills gaps (never overwrites), and the
         # optional predecessor link / start_source are recorded.
+        # The link runs first so an explicit start_source beats metadata.start_source.
+        if await self._link_previous_session(existing, previous_session_id, start_source, warnings):
+            changed = True
         if self._merge_caller_metadata(existing, extra_metadata):
             changed = True
-        if await self._link_previous_session(existing, previous_session_id, start_source, warnings):
+        # _merge_caller_metadata may add an invalid metadata start_source.
+        if await self._link_previous_session(existing, None, None, warnings):
             changed = True
         # Issue #241: adopting a hook-created (sentinel-path) session
         # with a real path binds it; a real stored path is kept.
@@ -1382,6 +1400,8 @@ class SessionIntelligenceEngine:
         moved_counts: dict[str, int] | None = None
         if changed:
             self.mark_dirty(session_id)
+            if self.use_filesystem and (self.claude_sessions_path / session_id).is_dir():
+                self._write_session_metadata_file(existing)
             if self.database:
                 if moved_from is not None:
                     # Rebind first: it moves the session row and its entries in one
@@ -1423,6 +1443,17 @@ class SessionIntelligenceEngine:
         """
         meta = session.metadata
         changed = False
+        tags = (extra or {}).get("tags")
+        if isinstance(tags, list):
+            for tag in tags:
+                if isinstance(tag, str) and tag not in meta.tags:
+                    meta.tags.append(tag)
+                    changed = True
+        user = (extra or {}).get("user")
+        if isinstance(user, str) and user and meta.user == "claude" and user != "claude":
+            # "claude" is the create default, so it is a gap, not a caller choice.
+            meta.user = user
+            changed = True
         for key, value in (extra or {}).items():
             if key in _CREATE_TYPED_METADATA_KEYS or value is None:
                 continue
@@ -1460,26 +1491,75 @@ class SessionIntelligenceEngine:
             elif meta.parent_session:
                 kind = "previous_session_conflict"
                 text = f"already linked to {meta.parent_session!r}; {prev!r} was not stored"
-            elif await self._hydrate_session(prev) is None:
-                kind, text = "previous_session_unknown", f"no session {prev!r}"
             else:
-                meta.parent_session = prev
-                changed = True
-                kind, text = "", ""
+                exists = await self._session_exists(prev)
+                if exists is None:
+                    kind, text = (
+                        "previous_session_lookup_failed",
+                        f"could not look up {prev!r}; link not stored, retry",
+                    )
+                elif not exists:
+                    kind, text = "previous_session_unknown", f"no session {prev!r}"
+                elif meta.parent_session and meta.parent_session != prev:
+                    # Re-checked after the await: a concurrent call may have
+                    # linked this session meanwhile; the first link wins.
+                    kind = "previous_session_conflict"
+                    text = f"already linked to {meta.parent_session!r}; {prev!r} was not stored"
+                else:
+                    if meta.parent_session != prev:
+                        meta.parent_session = prev
+                        changed = True
+                    kind, text = "", ""
             if kind:
                 warnings.append({"kind": kind, "message": text})
-        if start_source:
-            if start_source not in _START_SOURCES:
+        if start_source is not None:
+            if isinstance(start_source, str) and start_source in _START_SOURCES:
+                if "start_source" not in meta.custom_attributes:
+                    meta.custom_attributes["start_source"] = start_source
+                    changed = True
+            else:
                 warnings.append(
                     {
                         "kind": "start_source_invalid",
                         "message": f"start_source must be one of {sorted(_START_SOURCES)}",
                     }
                 )
-            elif "start_source" not in meta.custom_attributes:
-                meta.custom_attributes["start_source"] = start_source
-                changed = True
+        # A metadata-supplied start_source is validated like the explicit one.
+        stored = meta.custom_attributes.get("start_source")
+        if stored is not None and not (isinstance(stored, str) and stored in _START_SOURCES):
+            del meta.custom_attributes["start_source"]
+            changed = True
+            warnings.append(
+                {
+                    "kind": "start_source_invalid",
+                    "message": f"metadata.start_source must be one of {sorted(_START_SOURCES)}",
+                }
+            )
         return changed
+
+    async def _session_exists(self, session_id: str) -> bool | None:
+        """Read-only existence check that never hydrates or dirties session_cache.
+
+        Returns None when the lookup itself failed (not the same as missing).
+        """
+        if session_id in self.session_cache:
+            return True
+        if not self.database:
+            return False
+        try:
+            return bool(await self.database.get_session(session_id))
+        except Exception as e:
+            debug_logger.warning(f"Predecessor lookup failed for {session_id!r}: {e!r}")
+            return None
+
+    def _write_session_metadata_file(self, session: Session) -> None:
+        """Rewrite session-metadata.json so filesystem resume sees link/metadata edits."""
+        try:
+            path = self.claude_sessions_path / session.id / "session-metadata.json"
+            with open(path, "w") as f:
+                json.dump(session.model_dump(), f, indent=2, default=str)
+        except Exception as e:
+            debug_logger.warning(f"Session metadata file rewrite skipped: {e!r}")
 
     async def _fill_session_link(self, result: SessionResult, data: Any) -> None:
         """Set top-level previous_session_id/start_source on a lifecycle result (issue #284).
@@ -1488,6 +1568,11 @@ class SessionIntelligenceEngine:
         never hydrates, so a finalized session is not put back in session_cache.
         """
         meta: Any
+        if isinstance(data, dict) and "previous_session_id" in data and "start_source" in data:
+            # Compact result (no metadata blob): it already carries both fields.
+            result.previous_session_id = data["previous_session_id"]
+            result.start_source = data["start_source"]
+            return
         if isinstance(data, Session):
             meta = data.metadata
         elif (cached := self.session_cache.get(result.session_id)) is not None:
@@ -2060,6 +2145,7 @@ class SessionIntelligenceEngine:
             "completed_at": session.completed.isoformat() if session.completed else None,
             "last_seen_at": session.last_seen_at.isoformat() if session.last_seen_at else None,
             "previous_session_id": session.metadata.parent_session,
+            "start_source": session.metadata.custom_attributes.get("start_source"),
             "counts": {
                 "agents_executed": len(agents),
                 "total_steps": sum(len(a.execution_steps) for a in agents),

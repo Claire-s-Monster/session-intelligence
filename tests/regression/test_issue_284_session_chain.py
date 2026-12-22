@@ -198,8 +198,8 @@ async def test_successor_lookup_is_newest_first_and_limited(engine):
 
     assert len(ids) == 2
     full = await engine.database.list_successor_session_ids(OLD)
-    assert sorted(full) == ["kid-0", "kid-1", "kid-2"]
-    assert ids == full[:2]
+    assert full == ["kid-2", "kid-1", "kid-0"]
+    assert ids == ["kid-2", "kid-1"]
 
 
 @pytest.mark.regression
@@ -251,6 +251,16 @@ async def test_bad_start_source_is_warned_and_not_stored(engine):
 
 
 @pytest.mark.regression
+async def test_explicit_start_source_beats_metadata_and_bad_metadata_is_dropped(engine):
+    result = await _create(engine, NEW, start_source="clear", metadata={"start_source": "resume"})
+    assert result.start_source == "clear"
+
+    bad = await _create(engine, "kid-bad", metadata={"start_source": 5})
+    assert _kinds(bad) == ["start_source_invalid"]
+    assert "start_source" not in (await _stored_metadata(engine, "kid-bad"))["custom_attributes"]
+
+
+@pytest.mark.regression
 async def test_postgres_successor_query_uses_metadata_path():
     seen = {}
 
@@ -278,6 +288,7 @@ async def test_postgres_successor_query_uses_metadata_path():
     assert ids == ["kid-b", "kid-a"]
     assert "metadata->>'parent_session' = $1" in seen["sql"]
     assert "ORDER BY started_at DESC" in seen["sql"]
+    assert "LIMIT $2" in seen["sql"]
     assert seen["args"] == (OLD, 20)
 
 

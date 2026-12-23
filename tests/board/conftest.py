@@ -58,8 +58,35 @@ def clock() -> Clock:
     return Clock()
 
 
+class AutoSecretEngine(BoardEngine):
+    """Engine that replays the secret board_register issued to a uuid.
+
+    Most board tests are about boards, not caller identity, and re-send bare
+    callers after registering. This keeps them terse; test_board_secret.py
+    uses the plain engine (`raw_board`) and sends secrets explicitly.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.issued: dict[str, str] = {}
+
+    async def board_register(self, caller: dict[str, Any]) -> dict[str, Any]:
+        out = await super().board_register(caller=caller)
+        if "secret" in out:
+            self.issued[caller["session_uuid"]] = out["secret"]
+        return out
+
+    async def _verify_secret(self, tx: Any, uuid: str, secret: str | None, **kwargs: Any) -> None:
+        await super()._verify_secret(tx, uuid, secret or self.issued.get(uuid), **kwargs)
+
+
 @pytest.fixture
-def board(db, clock) -> BoardEngine:
+def board(db, clock) -> AutoSecretEngine:
+    return AutoSecretEngine(lambda: db, now=clock)
+
+
+@pytest.fixture
+def raw_board(db, clock) -> BoardEngine:
     return BoardEngine(lambda: db, now=clock)
 
 

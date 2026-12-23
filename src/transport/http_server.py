@@ -1148,9 +1148,10 @@ curl -X POST http://127.0.0.1:4002/tools/agent_query_learnings \\
                 return JSONResponse(
                     status_code=400, content={"status": "error", "error": "invalid_params"}
                 )
-            return await _dispatch_board_tool(
-                request, "board_digest", {"session_uuid": session_uuid}
-            )
+            args: dict[str, Any] = {"session_uuid": session_uuid}
+            if isinstance(body.get("secret"), str):
+                args["secret"] = body["secret"]
+            return await _dispatch_board_tool(request, "board_digest", args)
 
         @app.post("/tools/board_status")
         async def board_status(

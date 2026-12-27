@@ -10,6 +10,7 @@ from core.session_engine import SessionContextRequiredError, SessionIntelligence
 from lean_mcp_interface import LeanMCPInterface
 from models.session_models import DashboardResult, DashboardType
 from persistence.sqlite import SQLiteBackend
+from tests._fastmcp_tools import get_tool_fn
 
 PROJECT = "dash-project"
 MISSING_ID = "9d4f7a10-2c6b-4e0a-b1d8-3f5e6a7b8c92"
@@ -162,7 +163,7 @@ async def test_invalid_dashboard_type_raises(engine, seeded):
 
 @pytest.mark.regression
 async def test_dispatch_health_by_project_name(engine, seeded):
-    execute = LeanMCPInterface(engine).app._tool_manager._tools["execute_tool"].fn
+    execute = get_tool_fn(LeanMCPInterface(engine).app, "execute_tool")
 
     result = await execute(
         "session_get_dashboard", {"dashboard_type": "health", "project_name": PROJECT}

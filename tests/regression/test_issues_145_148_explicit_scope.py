@@ -17,6 +17,7 @@ import pytest
 from core.session_engine import SessionIntelligenceEngine
 from lean_mcp_interface import LeanMCPInterface
 from persistence.sqlite import SQLiteBackend
+from tests._fastmcp_tools import get_tool_fn
 
 ABANDONED_ID = "5b0e1c5a-8f3d-4a53-9a57-6a1c2b3d4e51"
 MISSING_ID = "9d4f7a10-2c6b-4e0a-b1d8-3f5e6a7b8c92"
@@ -126,7 +127,7 @@ async def test_finalize_explicit_id_that_does_not_exist_names_the_id(engine):
 @pytest.mark.regression
 async def test_monitor_health_project_name_only_via_dispatch(engine):
     interface = LeanMCPInterface(engine)
-    execute = interface.app._tool_manager._tools["execute_tool"].fn
+    execute = get_tool_fn(interface.app, "execute_tool")
     await engine.session_manage_lifecycle(operation="create", project_name=PROJECT)
 
     result = await execute("session_monitor_health", {"project_name": PROJECT})

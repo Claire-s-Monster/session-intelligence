@@ -2953,7 +2953,7 @@ def create_lean_interface(
     if database:
         original_run_stdio = app.run_stdio_async
 
-        async def run_stdio_with_db(show_banner: bool = True) -> None:
+        async def run_stdio_with_db(*args: Any, **kwargs: Any) -> None:
             """Wrap run_stdio_async to initialize/cleanup database."""
             # Initialize database connection pool
             try:
@@ -2965,7 +2965,7 @@ def create_lean_interface(
 
             try:
                 # Run the original stdio server
-                await original_run_stdio(show_banner=show_banner)
+                await original_run_stdio(*args, **kwargs)
             finally:
                 # Cleanup database on shutdown
                 if session_engine.database:

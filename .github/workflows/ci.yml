@@ -21,7 +21,7 @@ jobs:
       actions: read
       security-events: write
       id-token: write
-    uses: Claire-s-Monster/ci-framework/.github/workflows/reusable-ci.yml@da66bc8b6676aaf1da0ece0087d2bd15fb5d87ee  # v5.5.0
+    uses: Claire-s-Monster/ci-framework/.github/workflows/reusable-ci.yml@62b87b25257e812c8ff2ce4487b63e23611db21f  # v5.7.0
     with:
       pixi-environment: "ci"
       python-versions: '["3.11", "3.12"]'

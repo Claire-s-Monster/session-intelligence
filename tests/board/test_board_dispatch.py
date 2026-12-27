@@ -16,6 +16,7 @@ import pytest
 from core.session_engine import SessionIntelligenceEngine
 from lean_mcp_interface import LeanMCPInterface
 from persistence import DatabaseConfig
+from tests._fastmcp_tools import get_tool_fn
 from tests.board.conftest import make_caller
 from transport.http_server import HTTPSessionIntelligenceServer, NotificationManager
 from transport.mcp_session_manager import MCPSessionManager
@@ -70,7 +71,7 @@ async def call(request, stack):
     """call(tool, params) -> decoded execute_tool envelope on the chosen transport."""
     lean, app = stack
     if request.param == "stdio":
-        execute = lean.app._tool_manager._tools["execute_tool"].fn
+        execute = get_tool_fn(lean.app, "execute_tool")
 
         async def stdio_call(tool: str, params: dict[str, Any]) -> dict[str, Any]:
             return await execute(tool, params)
@@ -125,7 +126,7 @@ async def test_all_board_tools_are_registered_once(stack):
 
 async def test_discovery_lists_board_tools_on_both_transports(stack):
     lean, app = stack
-    stdio = lean.app._tool_manager._tools["discover_tools"].fn("board_")
+    stdio = get_tool_fn(lean.app, "discover_tools")("board_")
     assert {t["name"] for t in stdio["available_tools"]} == BOARD_TOOLS
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://testserver"

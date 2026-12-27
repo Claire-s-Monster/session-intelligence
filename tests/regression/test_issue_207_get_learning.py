@@ -16,6 +16,7 @@ from core.session_engine import SessionIntelligenceEngine
 from lean_mcp_interface import LeanMCPInterface
 from persistence.postgresql import PostgreSQLBackend
 from persistence.sqlite import SQLiteBackend
+from tests._fastmcp_tools import get_tool_fn
 
 LEARNING_KEYS = {
     "id",
@@ -53,7 +54,7 @@ async def lean_interface(engine):
 
 
 def _get_meta_tool(interface: LeanMCPInterface, name: str):
-    return interface.app._tool_manager._tools[name].fn
+    return get_tool_fn(interface.app, name)
 
 
 @pytest.mark.regression

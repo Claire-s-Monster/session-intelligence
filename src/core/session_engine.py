@@ -4963,9 +4963,9 @@ class SessionIntelligenceEngine:
                 row["outline_source"] = source
             if search is not None:
                 row["search_matches"] = {}
-                for field in fields:
-                    found, total = find_matches(row[field], search)
-                    row["search_matches"][field] = {
+                for field_name in fields:
+                    found, total = find_matches(row[field_name], search)
+                    row["search_matches"][field_name] = {
                         "total": total,
                         "returned": len(found),
                         "matches": found,
@@ -4976,13 +4976,13 @@ class SessionIntelligenceEngine:
 
         windows: dict[str, dict[str, int | None]] = {}
         errors: list[str] = []
-        for field in fields:
-            text = row[field]
+        for field_name in fields:
+            text = row[field_name]
             if section is not None:
                 text, error = extract_section(text, section)
                 if error:
-                    errors.append(f"{field}: {error}")
-            row[field], windows[field] = apply_window(text, offset, max_chars)
+                    errors.append(f"{field_name}: {error}")
+            row[field_name], windows[field_name] = apply_window(text, offset, max_chars)
         row["_body_window"] = windows
         if errors:
             row["_section_error"] = "; ".join(errors)

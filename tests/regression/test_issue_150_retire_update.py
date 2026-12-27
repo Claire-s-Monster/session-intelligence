@@ -12,6 +12,7 @@ from core.session_engine import SessionIntelligenceEngine
 from lean_mcp_interface import LeanMCPInterface
 from persistence.postgresql import PostgreSQLBackend
 from persistence.sqlite import SQLiteBackend
+from tests._fastmcp_tools import get_tool_fn
 
 PROJECT = "proj-150"
 
@@ -249,7 +250,7 @@ async def test_tools_registered_and_dispatch(engine, tmp_path):
         assert interface.tool_registry[name]["schema"]["required"]
 
     logged = await _log_learning(engine, tmp_path, "quokkafix via tool")
-    execute = interface.app._tool_manager._tools["execute_tool"].fn
+    execute = get_tool_fn(interface.app, "execute_tool")
     ok = await execute("session_retire_learning", {"learning_id": logged.id})
     assert ok["status"] == "success"
     assert ok["result"]["status"] == "success"

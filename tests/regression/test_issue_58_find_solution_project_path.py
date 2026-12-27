@@ -24,6 +24,7 @@ import pytest
 from core.session_engine import SessionIntelligenceEngine
 from lean_mcp_interface import LeanMCPInterface
 from persistence.sqlite import SQLiteBackend
+from tests._fastmcp_tools import get_tool_fn
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -47,11 +48,7 @@ async def lean_interface(tmp_path):
 
 def _get_meta_tool(interface: LeanMCPInterface, name: str):
     """Return the callable registered as a FastMCP tool by name."""
-    # FastMCP stores tools in ._tool_manager._tools (dict keyed by name).
-    # We access the underlying fn to call it directly in tests.
-    manager = interface.app._tool_manager
-    tool_obj = manager._tools[name]
-    return tool_obj.fn
+    return get_tool_fn(interface.app, name)
 
 
 # ---------------------------------------------------------------------------

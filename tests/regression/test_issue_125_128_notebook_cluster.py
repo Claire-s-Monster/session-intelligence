@@ -53,6 +53,7 @@ import pytest
 from core.session_engine import SessionIntelligenceEngine
 from lean_mcp_interface import LeanMCPInterface
 from persistence.sqlite import SQLiteBackend
+from tests._fastmcp_tools import get_tool_fn
 
 # ---------------------------------------------------------------------------
 # Shared fixtures
@@ -79,9 +80,7 @@ def _get_meta_tool(interface: LeanMCPInterface, name: str):
 
     Mirrors tests/engine/test_mcp_tool_dispatch.py::_get_meta_tool.
     """
-    manager = interface.app._tool_manager
-    tool_obj = manager._tools[name]
-    return tool_obj.fn
+    return get_tool_fn(interface.app, name)
 
 
 def _extract_session_id(create_result: dict) -> str:

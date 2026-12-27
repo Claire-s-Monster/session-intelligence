@@ -20,6 +20,7 @@ from core.session_engine import SessionIntelligenceEngine
 from lean_mcp_interface import LeanMCPInterface
 from persistence import DatabaseConfig
 from persistence.sqlite import SQLiteBackend
+from tests._fastmcp_tools import get_tool_fn
 from transport.http_server import HTTPSessionIntelligenceServer, NotificationManager
 from transport.mcp_session_manager import MCPSessionManager
 from transport.security import SecurityConfig
@@ -83,7 +84,7 @@ async def http_client(engine, lean, tmp_path):
 
 async def _lean_call(lean, tool_name, params):
     """Real lean `execute_tool` meta-tool registered on the FastMCP app."""
-    execute = lean.app._tool_manager._tools["execute_tool"].fn
+    execute = get_tool_fn(lean.app, "execute_tool")
     return await execute(tool_name, params)
 
 

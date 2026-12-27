@@ -175,7 +175,8 @@ except ImportError:
 
     F = TypeVar("F", bound=Callable[..., Any])
 
-    def db_retry(func: F) -> F:
+    # Fallback signature intentionally differs from tenacity's retry() result type.
+    def db_retry(func: F) -> F:  # type: ignore[misc]
         """No-op decorator when tenacity is not available."""
 
         @wraps(func)

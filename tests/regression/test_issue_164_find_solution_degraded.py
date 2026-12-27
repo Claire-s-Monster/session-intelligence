@@ -12,6 +12,7 @@ import pytest
 from core.session_engine import SessionIntelligenceEngine
 from lean_mcp_interface import LeanMCPInterface
 from persistence.sqlite import SQLiteBackend
+from tests._fastmcp_tools import get_tool_fn
 
 
 @pytest.fixture
@@ -141,7 +142,7 @@ async def test_both_partial_failures_join_reasons(engine, monkeypatch):
 async def test_degraded_flag_reaches_execute_tool_response(engine, monkeypatch):
     _break_query(engine, monkeypatch)
     interface = LeanMCPInterface(engine)
-    execute = interface.app._tool_manager._tools["execute_tool"].fn
+    execute = get_tool_fn(interface.app, "execute_tool")
 
     response = await execute("session_find_solution", {"error_text": "anything"})
 

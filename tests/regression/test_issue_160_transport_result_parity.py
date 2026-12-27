@@ -65,6 +65,7 @@ from core.session_engine import SessionIntelligenceEngine
 from lean_mcp_interface import LeanMCPInterface
 from persistence import DatabaseConfig
 from persistence.sqlite import SQLiteBackend
+from tests._fastmcp_tools import get_tool_fn
 from transport.http_server import HTTPSessionIntelligenceServer, NotificationManager
 from transport.mcp_session_manager import MCPSessionManager
 from transport.security import SecurityConfig
@@ -176,9 +177,7 @@ async def _http_execute_tool(client: httpx.AsyncClient, tool_name: str, paramete
 
 def _get_meta_tool(interface: LeanMCPInterface, name: str):
     """Return the callable registered as a FastMCP tool by name."""
-    manager = interface.app._tool_manager
-    tool_obj = manager._tools[name]
-    return tool_obj.fn
+    return get_tool_fn(interface.app, name)
 
 
 async def _stdio_execute_tool(
